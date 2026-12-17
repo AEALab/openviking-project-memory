@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -119,16 +120,45 @@ test("SessionStart, UserPromptSubmit, Stop, and PreCompact hooks work end-to-end
       return;
     }
     if (url === "/api/v1/search/search") {
+      const parsedBody = JSON.parse(bodyText || "{}");
+      const q = String(parsedBody.query || "");
+      if (q.includes("PostgreSQL")) {
+        res.end(JSON.stringify({
+          status: "ok",
+          result: {
+            rendered: [
+              "- [fact] API service runs on port 8081 (viking://user/dev/memories/fact.md)",
+              "- [fact] Production PostgreSQL listens on 127.0.0.1:5432 (viking://user/dev/memories/pg.md)",
+              "- [resources] User-level persistent data storage (viking://user/dev)",
+            ].join("\n"),
+            entries: [
+              { uri: "viking://user/dev/memories/fact.md", category: "fact", score: 0.91, text: "API service runs on port 8081" },
+              { uri: "viking://user/dev/memories/pg.md", category: "fact", score: 0.88, text: "Production PostgreSQL listens on 127.0.0.1:5432" },
+              { uri: "viking://user/dev", category: "resources", score: 0.41, text: "User-level persistent data storage" },
+            ],
+          },
+        }));
+        return;
+      }
       res.end(JSON.stringify({
         status: "ok",
         result: {
-          rendered: "- [fact] API service runs on port 8081 (viking://user/dev/memories/fact.md)",
+          rendered: [
+            "- [fact] API service runs on port 8081 (viking://user/dev/memories/fact.md)",
+            "- [resources] Use this directory for resources (viking://user/dev/resources)",
+          ].join("\n"),
           entries: [
             {
               uri: "viking://user/dev/memories/fact.md",
               category: "fact",
               score: 0.91,
               text: "API service runs on port 8081",
+            },
+            {
+              uri: "viking://user/dev/resources",
+              category: "resources",
+              score: 0.42,
+              text: "Use this directory for resources",
             },
           ],
         },
@@ -199,10 +229,43 @@ test("SessionStart, UserPromptSubmit, Stop, and PreCompact hooks work end-to-end
     });
     assert.equal(ups.ok, true, ups.stderr);
     assert.equal(ups.json?.hookSpecificOutput?.hookEventName, "UserPromptSubmit");
-    assert.ok(ups.json.hookSpecificOutput.additionalContext.includes("API service runs on port 8081"));
+    const turn1Ctx = ups.json.hookSpecificOutput.additionalContext;
+    assert.ok(turn1Ctx.includes("API service runs on port 8081"));
+    assert.ok(!turn1Ctx.includes("viking://user/dev/resources"), "boilerplate non-leaf dir URI must be stripped");
     const searchReq = requests.find((r) => r.url === "/api/v1/search/search");
     assert.ok(searchReq && searchReq.body.includes("Which port runs the API service?"));
     assert.ok(!searchReq.body.includes("t3_code_instructions"));
+
+    // 2b. Low-signal & Turn 2+ non-intent prompts skip without hitting OpenViking
+    const reqCountAfterTurn1 = requests.length;
+    const upsLow = await runUpstreamScript(join(HOOKS_DIR, "user-prompt-submit.mjs"), {
+      cwd: PLUGIN_ROOT,
+      env: baseEnv,
+      stdinPayload: { session_id: "sess-1", cwd: workspaceDir, prompt: "好的继续" },
+    });
+    assert.equal(upsLow.ok, true, upsLow.stderr);
+    assert.deepEqual(upsLow.json, {});
+
+    const upsTurn2NoIntent = await runUpstreamScript(join(HOOKS_DIR, "user-prompt-submit.mjs"), {
+      cwd: PLUGIN_ROOT,
+      env: baseEnv,
+      stdinPayload: { session_id: "sess-1", cwd: workspaceDir, prompt: "把卡片间距调宽一点再看看效果" },
+    });
+    assert.equal(upsTurn2NoIntent.ok, true, upsTurn2NoIntent.stderr);
+    assert.deepEqual(upsTurn2NoIntent.json, {});
+    assert.equal(requests.length, reqCountAfterTurn1);
+
+    // 2c. Turn 2+ explicit-intent prompt recalls new unseen memory and deduplicates Turn-1 URI
+    const upsTurn2Intent = await runUpstreamScript(join(HOOKS_DIR, "user-prompt-submit.mjs"), {
+      cwd: PLUGIN_ROOT,
+      env: baseEnv,
+      stdinPayload: { session_id: "sess-1", cwd: workspaceDir, prompt: "Check production PostgreSQL port configuration" },
+    });
+    assert.equal(upsTurn2Intent.ok, true, upsTurn2Intent.stderr);
+    const turn2Ctx = upsTurn2Intent.json?.hookSpecificOutput?.additionalContext || "";
+    assert.ok(turn2Ctx.includes("127.0.0.1:5432"));
+    assert.ok(!turn2Ctx.includes("viking://user/dev/memories/fact.md"), "already-injected Turn 1 URI must be deduplicated");
+    assert.ok(!turn2Ctx.includes("User-level persistent data storage"), "root boilerplate URI must be stripped");
 
     // 3. Stop
     await writeFile(transcriptPath, [
@@ -229,6 +292,100 @@ test("SessionStart, UserPromptSubmit, Stop, and PreCompact hooks work end-to-end
     });
     assert.equal(preCompact.ok, true, preCompact.stderr);
     assert.ok(requests.some((r) => r.url.includes("/sessions/cx-cc-sess-1/commit")), "PreCompact must commit session");
+  } finally {
+    server.close();
+    await rm(tempHome, { recursive: true, force: true });
+  }
+});
+
+test("claude mcp-proxy.mjs runs upstream proxy in-process without spawning a second Node process", async () => {
+  const server = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    res.setHeader("Content-Type", "application/json");
+    if (req.url === "/mcp") {
+      res.end(JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        result: {
+          protocolVersion: "2024-11-05",
+          capabilities: {},
+          serverInfo: { name: "openviking-mock", version: "1.0.0" },
+        },
+      }));
+      return;
+    }
+    res.end(JSON.stringify({ status: "ok" }));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+
+  const tempHome = await mkdtemp(join(tmpdir(), "ov-cc-mcp-"));
+  const ovDir = join(tempHome, ".openviking");
+  const cliConfPath = join(ovDir, "ovcli.conf");
+
+  try {
+    await mkdir(ovDir, { recursive: true });
+    await writeFile(cliConfPath, JSON.stringify({ url: `http://127.0.0.1:${port}`, api_key: "test-key" }), { mode: 0o600 });
+
+    const proxyPath = join(PLUGIN_ROOT, "servers", "mcp-proxy.mjs");
+    const child = spawn(process.execPath, [proxyPath], {
+      cwd: PLUGIN_ROOT,
+      env: {
+        ...process.env,
+        HOME: tempHome,
+        OPENVIKING_CLI_CONFIG_FILE: cliConfPath,
+        OPENVIKING_CREDENTIAL_SOURCE: "cli",
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    try {
+      const responseLine = await new Promise((resolve, reject) => {
+        let buf = "";
+        let stderr = "";
+        const timer = setTimeout(() => reject(new Error(`mcp-proxy timeout; stderr=${stderr}`)), 8000);
+        child.stderr.on("data", (chunk) => { stderr += chunk.toString("utf8"); });
+        child.stdout.on("data", (chunk) => {
+          buf += chunk.toString("utf8");
+          const nl = buf.indexOf("\n");
+          if (nl >= 0) {
+            clearTimeout(timer);
+            resolve(buf.slice(0, nl));
+          }
+        });
+        child.on("error", (err) => { clearTimeout(timer); reject(err); });
+        child.on("exit", (code) => {
+          clearTimeout(timer);
+          reject(new Error(`mcp-proxy exited early (${code}); stderr=${stderr}`));
+        });
+
+        child.stdin.write(JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2024-11-05",
+            capabilities: {},
+            clientInfo: { name: "test-client", version: "1.0.0" },
+          },
+        }) + "\n");
+      });
+
+      const parsed = JSON.parse(responseLine);
+      assert.equal(parsed.id, 1);
+      assert.equal(parsed.result?.serverInfo?.name, "openviking-mock");
+
+      const psOut = await new Promise((resolve) => {
+        const pg = spawn("pgrep", ["-P", String(child.pid)]);
+        let pout = "";
+        pg.stdout.on("data", (c) => { pout += c.toString("utf8"); });
+        pg.on("close", () => resolve(pout.trim()));
+      });
+      assert.equal(psOut, "", `expected single Node process, found child PIDs: ${psOut}`);
+    } finally {
+      child.kill("SIGTERM");
+    }
   } finally {
     server.close();
     await rm(tempHome, { recursive: true, force: true });

@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const EXPECTED_FILE_COUNT = 140; // Updated together with the npm release file manifest.
+const EXPECTED_FILE_COUNT = 141; // Updated together with the npm release file manifest.
 
 export function verifyPackage(directory) {
   const root = resolve(directory);
@@ -43,8 +43,8 @@ export function verifyPackage(directory) {
   const npm = readJson("package.json");
   assert.equal(npm.name, "@haowux/openviking-project-memory");
   assert.equal(npm.engines.node, ">=22");
-  assert.equal(npm.bin["ov-memory"], "./ov-memory.mjs");
-  assert.equal(npm.bin["openviking-project-memory"], "./openviking-project-memory.mjs");
+  assert.equal(npm.bin["ov-memory"], "ov-memory.mjs");
+  assert.equal(npm.bin["openviking-project-memory"], "openviking-project-memory.mjs");
   assert.equal(npm.scripts.postinstall, "node scripts/install.mjs --postinstall");
   assert.equal(npm.publishConfig.access, "public");
   for (const path of ["LICENSE", "NOTICE.md", "README.md", "ov-memory.mjs",
@@ -52,6 +52,7 @@ export function verifyPackage(directory) {
     "scripts/install-claude.mjs",
     "scripts/codex-config.mjs", "scripts/setup-after-install.mjs",
     "codex-memory-plugin/scripts/ov-memory.mjs", "codex-memory-plugin/scripts/read-routing.mjs",
+    "codex-memory-plugin/scripts/shared/recall-guard.mjs",
     "codex-memory-plugin/servers/combined-read.mjs",
     "antigravity-memory-plugin/lib/adapter-utils.mjs", "antigravity-memory-plugin/lib/transcript-adapter.mjs",
     "antigravity-memory-plugin/scripts/ov-memory.mjs", "antigravity-memory-plugin/servers/mcp-proxy.mjs",

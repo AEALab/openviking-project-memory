@@ -3,6 +3,29 @@ import { appendFileSync, existsSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  evaluateRecallGate,
+  hasExplicitRecallIntent,
+  hashRecallPrompt,
+  isBoilerplateMemoryUri,
+  isLowSignalRecallPrompt,
+  loadRecallSessionState as loadSharedRecallSessionState,
+  pruneStaleRecallStates,
+  purifyRecallContext,
+  resolveMaxBulletsPerSource,
+  saveRecallSessionState as saveSharedRecallSessionState,
+} from "../../codex-memory-plugin/scripts/shared/recall-guard.mjs";
+
+export {
+  evaluateRecallGate,
+  hasExplicitRecallIntent,
+  hashRecallPrompt,
+  isBoilerplateMemoryUri,
+  isLowSignalRecallPrompt,
+  pruneStaleRecallStates,
+  purifyRecallContext,
+  resolveMaxBulletsPerSource,
+};
 
 const BUNDLED_UPSTREAM_ROOT = fileURLToPath(new URL("../../codex-memory-plugin", import.meta.url));
 
@@ -41,10 +64,10 @@ export function buildUpstreamEnv(env = process.env, extra = {}) {
     // Default off on Claude Code so single-library recall does not spawn `codex exec`
     // unless the user explicitly enables it with OPENVIKING_RECALL_COMPRESS=1.
     OPENVIKING_RECALL_COMPRESS: env.OPENVIKING_RECALL_COMPRESS ?? "0",
-    // Keep per-request and recall budgets well inside Claude Code's hook timeout
-    // so one stalled source in combined mode cannot discard healthy source results.
-    OPENVIKING_TIMEOUT_MS: env.OPENVIKING_TIMEOUT_MS ?? "6000",
-    OPENVIKING_RECALL_TIMEOUT_MS: env.OPENVIKING_RECALL_TIMEOUT_MS ?? "15000",
+    // Keep per-request and recall budgets tight so one stalled source in combined
+    // mode cannot cause multi-second stalls on every turn.
+    OPENVIKING_TIMEOUT_MS: env.OPENVIKING_TIMEOUT_MS ?? "3500",
+    OPENVIKING_RECALL_TIMEOUT_MS: env.OPENVIKING_RECALL_TIMEOUT_MS ?? "6000",
     ...extra,
   };
 }
@@ -60,6 +83,14 @@ export function deriveAdapterSessionId(sessionId) {
   const id = String(sessionId || "").trim();
   if (!id) return "";
   return id.startsWith("cc-") ? id : `cc-${id}`;
+}
+
+export function loadRecallSessionState(sessionId, env = process.env) {
+  return loadSharedRecallSessionState(getClaudeStateDir(env), sessionId);
+}
+
+export function saveRecallSessionState(sessionId, state, env = process.env) {
+  saveSharedRecallSessionState(getClaudeStateDir(env), sessionId, state);
 }
 
 export async function readStdinText(stream = process.stdin) {

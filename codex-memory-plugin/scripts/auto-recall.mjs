@@ -35,6 +35,12 @@ import {
   normalizeContextEntry,
   postRecall,
 } from "./shared/recall-core.mjs";
+import {
+  evaluateRecallGate,
+  purifyRecallContext,
+  resolveMaxBulletsPerSource,
+  saveRecallSessionState,
+} from "./shared/recall-guard.mjs";
 import { resolveEffectivePeerId } from "./shared/workspace-peer.mjs";
 import { formatReadSource, loadReadRouting, readIdentity, requestReadJSON } from "./read-routing.mjs";
 
@@ -69,15 +75,35 @@ function wrapRecallContext(additionalContext) {
   ].join("\n");
 }
 
-function emit(additionalContext) {
+function emit(additionalContext, guardState = null) {
   if (!additionalContext) {
     output({});
     return;
   }
-  const wrappedContext = wrapRecallContext(additionalContext);
+  let wrappedContext = wrapRecallContext(additionalContext);
   if (!wrappedContext) {
     output({});
     return;
+  }
+  let injectedUris = [];
+  if (guardState && guardState.enabled) {
+    const purified = purifyRecallContext(wrappedContext, {
+      seenUris: new Set(guardState.sessionState.seenUris),
+      maxBulletsPerSource: resolveMaxBulletsPerSource(process.env),
+    });
+    wrappedContext = purified.context;
+    injectedUris = purified.injectedUris;
+    if (guardState.sessionId) {
+      saveRecallSessionState(guardState.stateDir, guardState.sessionId, {
+        lastPromptHash: guardState.promptHash,
+        recalledOnce: true,
+        seenUris: [...guardState.sessionState.seenUris, ...injectedUris],
+      });
+    }
+    if (!wrappedContext) {
+      output({});
+      return;
+    }
   }
   output({
     hookSpecificOutput: {
@@ -602,9 +628,22 @@ async function readRankedMemories(userPrompt, recallSessionId, source = null) {
 }
 
 async function combinedRecall(userPrompt, recallSessionId, sources) {
-  const deadline = Date.now() + Math.floor(cfg.recallTimeoutMs * 0.8);
+  const effectiveBudgetMs = process.env.OPENVIKING_RECALL_TIMEOUT_MS
+    ? cfg.recallTimeoutMs
+    : Math.min(cfg.recallTimeoutMs, 6000);
+  const effectiveSourceTimeoutMs = process.env.OPENVIKING_TIMEOUT_MS
+    ? cfg.timeoutMs
+    : Math.min(cfg.timeoutMs, 3500);
+  const deadline = Date.now() + Math.floor(effectiveBudgetMs * 0.8);
   const results = await Promise.all(sources.map(async (configuredSource) => {
-    const source = { ...configuredSource, deadline };
+    const source = {
+      ...configuredSource,
+      config: {
+        ...configuredSource.config,
+        timeoutMs: Math.min(configuredSource.config.timeoutMs, effectiveSourceTimeoutMs),
+      },
+      deadline,
+    };
     try {
       const health = await fetchJSON("/health", {}, {}, source);
       if (!health.ok) return null;
@@ -673,8 +712,33 @@ async function main() {
   }
 
   const routing = loadReadRouting(cfg);
+
+  const guardBypassed = process.env.OPENVIKING_RECALL_GUARD_BYPASS === "1";
+  let guardState = null;
+  if (!guardBypassed) {
+    const stateDir = getStateDir(cfg);
+    const gate = evaluateRecallGate({
+      prompt: userPrompt,
+      sessionId: codexSessionId,
+      stateDir,
+      env: process.env,
+    });
+    if (!gate.allowed) {
+      log("skip", { stage: "recall_guard", reason: gate.reason, recallMode: gate.recallMode });
+      emit();
+      return;
+    }
+    guardState = {
+      enabled: true,
+      stateDir,
+      sessionId: codexSessionId,
+      promptHash: gate.promptHash,
+      sessionState: gate.sessionState,
+    };
+  }
+
   if (routing.mode === "combined") {
-    emit(await combinedRecall(userPrompt, recallSessionId, routing.sources));
+    emit(await combinedRecall(userPrompt, recallSessionId, routing.sources), guardState);
     return;
   }
 
@@ -711,7 +775,7 @@ async function main() {
       compressed: compressedContext !== null,
       entryCount: endpointRecall.items.length,
     });
-    emit(memoryContext);
+    emit(memoryContext, guardState);
     return;
   }
 
@@ -724,7 +788,7 @@ async function main() {
   const compressedContext = await compressMemoryContext(userPrompt, memoryItems);
   const memoryContext = compressedContext === null ? fallbackDigest(memoryItems) : compressedContext;
 
-  emit(memoryContext);
+  emit(memoryContext, guardState);
 }
 
 main().catch((err) => { logError("uncaught", err); emit(); });

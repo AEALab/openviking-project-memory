@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -14,6 +14,7 @@ import {
 import {
   hasExplicitRecallIntent,
   isLowSignalRecallPrompt,
+  pruneStaleRecallStates,
   purifyRecallContext,
   resolveUpstreamPluginRoot,
   runUpstreamScript,
@@ -562,6 +563,31 @@ More detail: use the OpenViking MCP read/search tools with the cited viking:// U
   const emptyRes = purifyRecallContext(combined, { seenUris: allSeen, maxBulletsPerSource: 3 });
   assert.equal(emptyRes.context, "");
   assert.deepEqual(emptyRes.injectedUris, []);
+});
+
+test("pruneStaleRecallStates removes recall-dedup files older than 30 days while keeping fresh ones", async () => {
+  const stateDir = await mkdtemp(join(tmpdir(), "ov-prune-state-"));
+  const dedupDir = join(stateDir, "recall-dedup");
+  try {
+    await mkdir(dedupDir, { recursive: true });
+    const oldFile = join(dedupDir, "ag-old.json");
+    const freshFile = join(dedupDir, "ag-fresh.json");
+    await writeFile(oldFile, JSON.stringify({ lastPromptHash: "old" }) + "\n");
+    await writeFile(freshFile, JSON.stringify({ lastPromptHash: "fresh" }) + "\n");
+
+    const now = Date.now();
+    const fortyDaysAgo = new Date(now - 40 * 24 * 60 * 60 * 1000);
+    await utimes(oldFile, fortyDaysAgo, fortyDaysAgo);
+
+    const removed = pruneStaleRecallStates(stateDir, { now });
+    assert.equal(removed, 1);
+
+    const { existsSync } = await import("node:fs");
+    assert.equal(existsSync(oldFile), false, "40-day-old state file must be pruned");
+    assert.equal(existsSync(freshFile), true, "fresh state file must be preserved");
+  } finally {
+    await rm(stateDir, { recursive: true, force: true });
+  }
 });
 
 test("mcp-proxy.mjs runs upstream proxy in-process without spawning a second Node process", async () => {

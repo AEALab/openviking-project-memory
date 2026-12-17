@@ -148,7 +148,9 @@ test("real hooks and MCP proxy route by project and isolate backend session stat
     const targetStart = target.calls.length;
     const otherStart = other.calls.length;
     const sessionId = `routing-${target.name}`;
-    const recall = await runScript(join(SCRIPT_DIR, "auto-recall.mjs"), cwd, f.env, {
+    const recall = await runScript(join(SCRIPT_DIR, "auto-recall.mjs"), cwd, {
+      ...f.env, OPENVIKING_RECALL_GUARD_BYPASS: "1",
+    }, {
       session_id: sessionId, prompt: "Recall the synthetic routing fixture.",
     });
     assertSuccess(recall);

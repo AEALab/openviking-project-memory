@@ -5,12 +5,11 @@ import {
   buildSystemMessageInjection,
   buildUpstreamEnv,
   deriveAdapterSessionId,
-  hasExplicitRecallIntent,
-  hashRecallPrompt,
-  isLowSignalRecallPrompt,
-  loadRecallSessionState,
+  evaluateRecallGate,
+  getAntigravityStateDir,
   purifyRecallContext,
   readStdinText,
+  resolveMaxBulletsPerSource,
   resolveUpstreamPluginRoot,
   resolveWorkspaceCwd,
   runUpstreamScript,
@@ -40,13 +39,6 @@ async function main() {
     return;
   }
 
-  const recallMode = String(process.env.OPENVIKING_RECALL_MODE ?? "smart").trim().toLowerCase();
-  if (["0", "off", "false", "disabled", "none"].includes(recallMode)) {
-    appendAdapterLog("pre-invocation", "skip", { reason: "recall_mode_off" });
-    writeJson({});
-    return;
-  }
-
   const prompt = extractUserPrompt(input.lastUserInput || input.prompt || "");
   if (!prompt || PURE_SLASH_CMD_RE.test(prompt)) {
     appendAdapterLog("pre-invocation", "skip", { reason: "empty_or_slash", invocationNum });
@@ -54,37 +46,23 @@ async function main() {
     return;
   }
 
-  const skipLowSignal = !["0", "false", "no", "off"].includes(
-    String(process.env.OPENVIKING_RECALL_SKIP_LOW_SIGNAL ?? "1").trim().toLowerCase(),
-  );
-  if (skipLowSignal && isLowSignalRecallPrompt(prompt)) {
-    appendAdapterLog("pre-invocation", "skip", { reason: "low_signal_prompt", promptChars: prompt.length });
-    writeJson({});
-    return;
-  }
-
   const workspaceCwd = resolveWorkspaceCwd(input);
   const sessionId = deriveAdapterSessionId(input.conversationId || input.session_id || "");
-  const promptHash = hashRecallPrompt(prompt);
-  const sessionState = loadRecallSessionState(sessionId);
-
-  if (sessionId && sessionState.lastPromptHash === promptHash) {
-    appendAdapterLog("pre-invocation", "skip", { reason: "duplicate_prompt", sessionId, promptChars: prompt.length });
+  const gate = evaluateRecallGate({
+    prompt,
+    sessionId,
+    stateDir: getAntigravityStateDir(),
+    env: process.env,
+  });
+  if (!gate.allowed) {
+    appendAdapterLog("pre-invocation", "skip", {
+      reason: gate.reason,
+      recallMode: gate.recallMode,
+      sessionId,
+      promptChars: prompt.length,
+    });
     writeJson({});
     return;
-  }
-
-  if (sessionState.recalledOnce) {
-    if (recallMode === "first-only") {
-      appendAdapterLog("pre-invocation", "skip", { reason: "first_only_done", sessionId });
-      writeJson({});
-      return;
-    }
-    if (recallMode !== "always" && !hasExplicitRecallIntent(prompt)) {
-      appendAdapterLog("pre-invocation", "skip", { reason: "turn2_no_explicit_intent", sessionId, promptChars: prompt.length });
-      writeJson({});
-      return;
-    }
   }
 
   const upstreamRoot = resolveUpstreamPluginRoot();
@@ -92,7 +70,7 @@ async function main() {
 
   const result = await runUpstreamScript(scriptPath, {
     cwd: workspaceCwd,
-    env: buildUpstreamEnv(process.env),
+    env: buildUpstreamEnv(process.env, { OPENVIKING_RECALL_GUARD_BYPASS: "1" }),
     stdinPayload: {
       prompt,
       session_id: sessionId || undefined,
@@ -113,20 +91,16 @@ async function main() {
   }
 
   const rawContext = result.json?.hookSpecificOutput?.additionalContext || "";
-  const maxBulletsPerSource = Math.max(
-    1,
-    Math.floor(Number(process.env.OPENVIKING_RECALL_MAX_BULLETS_PER_SOURCE || 3)),
-  );
   const purified = purifyRecallContext(rawContext, {
-    seenUris: new Set(sessionState.seenUris),
-    maxBulletsPerSource,
+    seenUris: new Set(gate.sessionState.seenUris),
+    maxBulletsPerSource: resolveMaxBulletsPerSource(process.env),
   });
 
   if (sessionId) {
     saveRecallSessionState(sessionId, {
-      lastPromptHash: promptHash,
+      lastPromptHash: gate.promptHash,
       recalledOnce: true,
-      seenUris: [...sessionState.seenUris, ...purified.injectedUris],
+      seenUris: [...gate.sessionState.seenUris, ...purified.injectedUris],
     });
   }
 
@@ -134,7 +108,7 @@ async function main() {
   appendAdapterLog("pre-invocation", "done", {
     sessionId,
     cwd: workspaceCwd,
-    recallMode,
+    recallMode: gate.recallMode,
     promptChars: prompt.length,
     rawChars: rawContext.length,
     injectedChars: additionalContext.length,

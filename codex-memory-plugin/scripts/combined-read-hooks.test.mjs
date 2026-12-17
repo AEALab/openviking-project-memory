@@ -240,7 +240,7 @@ test("directory overrides control both recall and startup profile without changi
     assert.equal(team.requests.length, 0);
     await writeFile(routingPath, JSON.stringify({ mode: "separate", sources: configs,
       directories: { [home]: "combined" } }));
-    const recalled = context(await run("auto-recall.mjs", recallInput));
+    const recalled = context(await run("auto-recall.mjs", { ...recallInput, session_id: "combined-session-override" }));
     const started = context(await run("session-start-commit.mjs", startupInput));
     assert.match(recalled, /local unique memory/); assert.match(recalled, /team unique memory/);
     assert.match(started, /local unique profile/); assert.match(started, /team unique profile/);

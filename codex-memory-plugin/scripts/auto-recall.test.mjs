@@ -645,3 +645,94 @@ test("auto-recall preserves explicit default user memory target", async () => {
     await rm(stateDir, { recursive: true, force: true });
   }
 });
+
+test("auto-recall applies shared smart gating, boilerplate purification, and cross-turn URI dedup for Codex", async () => {
+  const stateDir = await mkdtemp(join(tmpdir(), "ov-codex-smart-recall-"));
+  const requests = [];
+
+  try {
+    await withMockOpenViking(async (req, res) => {
+      const url = new URL(req.url, "http://127.0.0.1");
+      if (req.method === "GET" && url.pathname === "/health") {
+        writeJson(res, { status: "ok" });
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/api/v1/search/search") {
+        const body = await readRequestBody(req);
+        requests.push(body);
+        if (String(body.query || "").includes("PostgreSQL")) {
+          writeJson(res, {
+            status: "ok",
+            result: {
+              rendered: [
+                "- [fact] FastAPI runs on port 8081 (viking://user/dev/memories/fact.md)",
+                "- [fact] Production PostgreSQL listens on 5432 (viking://user/dev/memories/pg.md)",
+                "- [resources] User-level persistent data storage (viking://user/dev)",
+              ].join("\n"),
+              entries: [
+                { uri: "viking://user/dev/memories/fact.md", category: "fact", score: 0.9, text: "FastAPI runs on port 8081" },
+                { uri: "viking://user/dev/memories/pg.md", category: "fact", score: 0.88, text: "Production PostgreSQL listens on 5432" },
+                { uri: "viking://user/dev", category: "resources", score: 0.45, text: "User-level persistent data storage" },
+              ],
+            },
+          });
+          return;
+        }
+        writeJson(res, {
+          status: "ok",
+          result: {
+            rendered: [
+              "- [fact] FastAPI runs on port 8081 (viking://user/dev/memories/fact.md)",
+              "- [resources] Use this directory for resources (viking://user/dev/resources)",
+            ].join("\n"),
+            entries: [
+              { uri: "viking://user/dev/memories/fact.md", category: "fact", score: 0.9, text: "FastAPI runs on port 8081" },
+              { uri: "viking://user/dev/resources", category: "resources", score: 0.42, text: "Use this directory for resources" },
+            ],
+          },
+        });
+        return;
+      }
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ status: "error", error: { message: "not found" } }));
+    }, async (baseUrl) => {
+      const env = {
+        OPENVIKING_AUTO_RECALL: "1",
+        OPENVIKING_CODEX_STATE_DIR: stateDir,
+        OPENVIKING_STATE_DIR: stateDir,
+        OPENVIKING_CONFIG_FILE: join(stateDir, "missing-ov.conf"),
+        OPENVIKING_CLI_CONFIG_FILE: join(stateDir, "missing-ovcli.conf"),
+        OPENVIKING_CREDENTIAL_SOURCE: "env",
+        OPENVIKING_RECALL_COMPRESS: "0",
+        OPENVIKING_RECALL_TIMEOUT_MS: "6000",
+        OPENVIKING_TIMEOUT_MS: "3500",
+        OPENVIKING_URL: baseUrl,
+      };
+
+      // Turn 1: recalls and strips boilerplate non-leaf URI
+      const t1 = await runAutoRecall({ prompt: "Which port runs FastAPI?", session_id: "codex:smart-1" }, env);
+      const out1 = JSON.parse(t1.stdout.trim());
+      assert.ok(out1.hookSpecificOutput.additionalContext.includes("FastAPI runs on port 8081"));
+      assert.ok(!out1.hookSpecificOutput.additionalContext.includes("viking://user/dev/resources"));
+
+      const reqsAfterT1 = requests.length;
+
+      // Turn 2: low-signal & non-intent prompts skip without hitting OpenViking
+      const t2Low = await runAutoRecall({ prompt: "好的继续", session_id: "codex:smart-1" }, env);
+      assert.deepEqual(JSON.parse(t2Low.stdout.trim()), {});
+      const t2Ui = await runAutoRecall({ prompt: "不好看，把按钮间距调宽一点改成卡片样式", session_id: "codex:smart-1" }, env);
+      assert.deepEqual(JSON.parse(t2Ui.stdout.trim()), {});
+      assert.equal(requests.length, reqsAfterT1);
+
+      // Turn 3: explicit-intent prompt recalls unseen memory and deduplicates Turn-1 URI
+      const t3 = await runAutoRecall({ prompt: "Check production PostgreSQL port configuration", session_id: "codex:smart-1" }, env);
+      const out3 = JSON.parse(t3.stdout.trim());
+      const ctx3 = out3.hookSpecificOutput.additionalContext;
+      assert.ok(ctx3.includes("Production PostgreSQL listens on 5432"));
+      assert.ok(!ctx3.includes("viking://user/dev/memories/fact.md"));
+      assert.ok(!ctx3.includes("User-level persistent data storage"));
+    });
+  } finally {
+    await rm(stateDir, { recursive: true, force: true });
+  }
+});

@@ -4,10 +4,15 @@ import {
   appendAdapterLog,
   buildUpstreamEnv,
   deriveAdapterSessionId,
+  evaluateRecallGate,
+  getClaudeStateDir,
+  purifyRecallContext,
   readStdinText,
+  resolveMaxBulletsPerSource,
   resolveUpstreamPluginRoot,
   resolveWorkspaceCwd,
   runUpstreamScript,
+  saveRecallSessionState,
   writeJson,
 } from "../lib/adapter-utils.mjs";
 import { extractUserPrompt } from "../lib/transcript-adapter.mjs";
@@ -34,12 +39,29 @@ async function main() {
 
   const workspaceCwd = resolveWorkspaceCwd(input);
   const sessionId = deriveAdapterSessionId(input.session_id || "");
+  const gate = evaluateRecallGate({
+    prompt,
+    sessionId,
+    stateDir: getClaudeStateDir(),
+    env: process.env,
+  });
+  if (!gate.allowed) {
+    appendAdapterLog("user-prompt-submit", "skip", {
+      reason: gate.reason,
+      recallMode: gate.recallMode,
+      sessionId,
+      promptChars: prompt.length,
+    });
+    writeJson({});
+    return;
+  }
+
   const upstreamRoot = resolveUpstreamPluginRoot();
   const scriptPath = join(upstreamRoot, "scripts", "auto-recall.mjs");
 
   const result = await runUpstreamScript(scriptPath, {
     cwd: workspaceCwd,
-    env: buildUpstreamEnv(process.env),
+    env: buildUpstreamEnv(process.env, { OPENVIKING_RECALL_GUARD_BYPASS: "1" }),
     stdinPayload: {
       prompt,
       session_id: sessionId || undefined,
@@ -59,14 +81,42 @@ async function main() {
     return;
   }
 
+  const rawContext = result.json?.hookSpecificOutput?.additionalContext || "";
+  const purified = purifyRecallContext(rawContext, {
+    seenUris: new Set(gate.sessionState.seenUris),
+    maxBulletsPerSource: resolveMaxBulletsPerSource(process.env),
+  });
+
+  if (sessionId) {
+    saveRecallSessionState(sessionId, {
+      lastPromptHash: gate.promptHash,
+      recalledOnce: true,
+      seenUris: [...gate.sessionState.seenUris, ...purified.injectedUris],
+    });
+  }
+
   appendAdapterLog("user-prompt-submit", "done", {
     sessionId,
     cwd: workspaceCwd,
+    recallMode: gate.recallMode,
     promptChars: prompt.length,
-    injectedChars: (result.json?.hookSpecificOutput?.additionalContext || "").length,
+    rawChars: rawContext.length,
+    injectedChars: purified.context.length,
+    injectedUriCount: purified.injectedUris.length,
   });
 
-  writeJson(result.json);
+  if (!purified.context) {
+    writeJson({});
+    return;
+  }
+
+  writeJson({
+    ...result.json,
+    hookSpecificOutput: {
+      ...(result.json.hookSpecificOutput || { hookEventName: "UserPromptSubmit" }),
+      additionalContext: purified.context,
+    },
+  });
 }
 
 main().catch((error) => {

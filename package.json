@@ -12,8 +12,8 @@
     "node": ">=22"
   },
   "bin": {
-    "openviking-project-memory": "./openviking-project-memory.mjs",
-    "ov-memory": "./ov-memory.mjs"
+    "openviking-project-memory": "openviking-project-memory.mjs",
+    "ov-memory": "ov-memory.mjs"
   },
   "files": [
     ".agents/plugins/marketplace.json",
