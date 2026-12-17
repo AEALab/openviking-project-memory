@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-import { spawn } from "node:child_process";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import {
   buildUpstreamEnv,
   resolveUpstreamPluginRoot,
@@ -9,30 +9,9 @@ import {
 const upstreamRoot = resolveUpstreamPluginRoot();
 const upstreamProxy = join(upstreamRoot, "servers", "mcp-proxy.mjs");
 
-// Spawn upstream proxy directly inheriting stdio and the exact workspace cwd.
-const child = spawn(process.execPath, [upstreamProxy, ...process.argv.slice(2)], {
-  cwd: process.cwd(),
-  env: buildUpstreamEnv(process.env),
-  stdio: "inherit",
-});
+// Run the upstream MCP proxy in-process so each session keeps one Node process
+// instead of keeping an idle wrapper process alive alongside the proxy.
+Object.assign(process.env, buildUpstreamEnv(process.env));
+process.argv[1] = upstreamProxy;
 
-for (const signal of ["SIGINT", "SIGTERM"]) {
-  process.on(signal, () => {
-    try {
-      child.kill(signal);
-    } catch { /* ignore */ }
-  });
-}
-
-child.on("error", (error) => {
-  process.stderr.write(`openviking-memory mcp-proxy launcher error: ${error.message}\n`);
-  process.exit(1);
-});
-
-child.on("exit", (code, signal) => {
-  if (signal) {
-    process.kill(process.pid, signal);
-    return;
-  }
-  process.exit(code ?? 0);
-});
+await import(pathToFileURL(upstreamProxy).href);

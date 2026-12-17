@@ -5,14 +5,16 @@ import {
   buildSystemMessageInjection,
   buildUpstreamEnv,
   deriveAdapterSessionId,
+  hasExplicitRecallIntent,
   hashRecallPrompt,
-  isDuplicateRecallPrompt,
   isLowSignalRecallPrompt,
+  loadRecallSessionState,
+  purifyRecallContext,
   readStdinText,
-  recordRecallPrompt,
   resolveUpstreamPluginRoot,
   resolveWorkspaceCwd,
   runUpstreamScript,
+  saveRecallSessionState,
   writeJson,
 } from "../lib/adapter-utils.mjs";
 import { extractUserPrompt } from "../lib/transcript-adapter.mjs";
@@ -38,6 +40,13 @@ async function main() {
     return;
   }
 
+  const recallMode = String(process.env.OPENVIKING_RECALL_MODE ?? "smart").trim().toLowerCase();
+  if (["0", "off", "false", "disabled", "none"].includes(recallMode)) {
+    appendAdapterLog("pre-invocation", "skip", { reason: "recall_mode_off" });
+    writeJson({});
+    return;
+  }
+
   const prompt = extractUserPrompt(input.lastUserInput || input.prompt || "");
   if (!prompt || PURE_SLASH_CMD_RE.test(prompt)) {
     appendAdapterLog("pre-invocation", "skip", { reason: "empty_or_slash", invocationNum });
@@ -57,10 +66,25 @@ async function main() {
   const workspaceCwd = resolveWorkspaceCwd(input);
   const sessionId = deriveAdapterSessionId(input.conversationId || input.session_id || "");
   const promptHash = hashRecallPrompt(prompt);
-  if (isDuplicateRecallPrompt(sessionId, promptHash)) {
+  const sessionState = loadRecallSessionState(sessionId);
+
+  if (sessionId && sessionState.lastPromptHash === promptHash) {
     appendAdapterLog("pre-invocation", "skip", { reason: "duplicate_prompt", sessionId, promptChars: prompt.length });
     writeJson({});
     return;
+  }
+
+  if (sessionState.recalledOnce) {
+    if (recallMode === "first-only") {
+      appendAdapterLog("pre-invocation", "skip", { reason: "first_only_done", sessionId });
+      writeJson({});
+      return;
+    }
+    if (recallMode !== "always" && !hasExplicitRecallIntent(prompt)) {
+      appendAdapterLog("pre-invocation", "skip", { reason: "turn2_no_explicit_intent", sessionId, promptChars: prompt.length });
+      writeJson({});
+      return;
+    }
   }
 
   const upstreamRoot = resolveUpstreamPluginRoot();
@@ -88,14 +112,33 @@ async function main() {
     return;
   }
 
-  recordRecallPrompt(sessionId, promptHash);
+  const rawContext = result.json?.hookSpecificOutput?.additionalContext || "";
+  const maxBulletsPerSource = Math.max(
+    1,
+    Math.floor(Number(process.env.OPENVIKING_RECALL_MAX_BULLETS_PER_SOURCE || 3)),
+  );
+  const purified = purifyRecallContext(rawContext, {
+    seenUris: new Set(sessionState.seenUris),
+    maxBulletsPerSource,
+  });
 
-  const additionalContext = result.json?.hookSpecificOutput?.additionalContext || "";
+  if (sessionId) {
+    saveRecallSessionState(sessionId, {
+      lastPromptHash: promptHash,
+      recalledOnce: true,
+      seenUris: [...sessionState.seenUris, ...purified.injectedUris],
+    });
+  }
+
+  const additionalContext = purified.context;
   appendAdapterLog("pre-invocation", "done", {
     sessionId,
     cwd: workspaceCwd,
+    recallMode,
     promptChars: prompt.length,
+    rawChars: rawContext.length,
     injectedChars: additionalContext.length,
+    injectedUriCount: purified.injectedUris.length,
   });
 
   writeJson(buildSystemMessageInjection(additionalContext));

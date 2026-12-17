@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -11,7 +12,9 @@ import {
   resolveBestTranscriptPath,
 } from "../lib/transcript-adapter.mjs";
 import {
+  hasExplicitRecallIntent,
   isLowSignalRecallPrompt,
+  purifyRecallContext,
   resolveUpstreamPluginRoot,
   runUpstreamScript,
 } from "../lib/adapter-utils.mjs";
@@ -163,16 +166,60 @@ test("SessionStart, PreInvocation, and Stop hooks speak strict Antigravity proto
       return;
     }
     if (url === "/api/v1/search/search") {
+      const parsedBody = JSON.parse(bodyText || "{}");
+      const q = String(parsedBody.query || "");
+      if (q.includes("PostgreSQL")) {
+        res.end(JSON.stringify({
+          status: "ok",
+          result: {
+            rendered: [
+              "- [fact] Project uses FastAPI on port 8081 (viking://user/dev/memories/fact.md)",
+              "- [fact] Production PostgreSQL listens on 127.0.0.1:5432 (viking://user/dev/memories/pg.md)",
+              "- [resources] User-level persistent data storage (viking://user/dev)",
+            ].join("\n"),
+            entries: [
+              {
+                uri: "viking://user/dev/memories/fact.md",
+                category: "fact",
+                score: 0.92,
+                text: "Project uses FastAPI on port 8081",
+              },
+              {
+                uri: "viking://user/dev/memories/pg.md",
+                category: "fact",
+                score: 0.89,
+                text: "Production PostgreSQL listens on 127.0.0.1:5432",
+              },
+              {
+                uri: "viking://user/dev",
+                category: "resources",
+                score: 0.45,
+                text: "User-level persistent data storage",
+              },
+            ],
+          },
+        }));
+        return;
+      }
       res.end(JSON.stringify({
         status: "ok",
         result: {
-          rendered: "- [fact] Project uses FastAPI on port 8081 (viking://user/dev/memories/fact.md)",
+          rendered: [
+            "- [fact] Project uses FastAPI on port 8081 (viking://user/dev/memories/fact.md)",
+            "- [resources] Use this directory for resources (viking://user/dev/resources)",
+          ].join("\n"),
           entries: [
             {
               uri: "viking://user/dev/memories/fact.md",
               category: "fact",
               score: 0.92,
               text: "Project uses FastAPI on port 8081",
+            },
+            {
+              uri: "viking://user/dev/resources",
+              category: "resources",
+              score: 0.42,
+              text: "Use this directory for resources",
             },
           ],
         },
@@ -262,7 +309,9 @@ test("SessionStart, PreInvocation, and Stop hooks speak strict Antigravity proto
     });
     assert.equal(piHit.ok, true, piHit.stderr);
     assert.ok(Array.isArray(piHit.json?.injectSteps));
-    assert.ok(piHit.json.injectSteps[0].systemMessage.systemMessage.includes("FastAPI on port 8081"));
+    const turn1Injected = piHit.json.injectSteps[0].systemMessage.systemMessage;
+    assert.ok(turn1Injected.includes("FastAPI on port 8081"));
+    assert.ok(!turn1Injected.includes("viking://user/dev/resources"), "boilerplate non-leaf dir URI must be stripped");
     const searchReq = requests.find((r) => r.url === "/api/v1/search/search");
     assert.ok(searchReq);
     assert.ok(searchReq.body.includes("Which port runs FastAPI?"));
@@ -301,7 +350,23 @@ test("SessionStart, PreInvocation, and Stop hooks speak strict Antigravity proto
     assert.deepEqual(piLowSignal.json, {}, "low-signal prompt must skip recall");
     assert.equal(requests.length, reqCountAfterFirstHit, "low-signal prompt must not hit OpenViking");
 
-    // A genuinely new substantive prompt in the same session must still trigger recall
+    // Turn 2+ generic non-intent prompt in smart mode must skip without hitting OpenViking
+    const piTurn2NoIntent = await runUpstreamScript(join(HOOKS_DIR, "pre-invocation.mjs"), {
+      cwd: PLUGIN_ROOT,
+      env: baseEnv,
+      stdinPayload: {
+        invocationNum: 0,
+        conversationId: "conv-test-1",
+        cwd: workspaceDir,
+        lastUserInput: "<USER_REQUEST><user_request>不好看，把按钮间距调宽一点改成卡片样式</user_request></USER_REQUEST>",
+        hookEventName: "PreInvocation",
+      },
+    });
+    assert.equal(piTurn2NoIntent.ok, true, piTurn2NoIntent.stderr);
+    assert.deepEqual(piTurn2NoIntent.json, {}, "turn 2+ generic prompt without recall intent must skip");
+    assert.equal(requests.length, reqCountAfterFirstHit, "turn 2+ generic prompt must not hit OpenViking");
+
+    // Turn 2+ prompt with explicit recall intent triggers recall, strips boilerplate, and deduplicates Turn-1 URI
     const piNewPrompt = await runUpstreamScript(join(HOOKS_DIR, "pre-invocation.mjs"), {
       cwd: PLUGIN_ROOT,
       env: baseEnv,
@@ -314,7 +379,11 @@ test("SessionStart, PreInvocation, and Stop hooks speak strict Antigravity proto
       },
     });
     assert.equal(piNewPrompt.ok, true, piNewPrompt.stderr);
-    assert.ok(Array.isArray(piNewPrompt.json?.injectSteps), "new substantive prompt must recall");
+    assert.ok(Array.isArray(piNewPrompt.json?.injectSteps), "turn 2+ explicit-intent prompt must recall");
+    const turn2Injected = piNewPrompt.json.injectSteps[0].systemMessage.systemMessage;
+    assert.ok(turn2Injected.includes("127.0.0.1:5432"), "new unseen memory must be injected");
+    assert.ok(!turn2Injected.includes("viking://user/dev/memories/fact.md"), "already-injected Turn 1 URI must be deduplicated");
+    assert.ok(!turn2Injected.includes("User-level persistent data storage"), "root boilerplate URI must be stripped");
     assert.ok(requests.length > reqCountAfterFirstHit);
 
     const transcriptPath = join(transcriptDir, "transcript.jsonl");
@@ -379,6 +448,11 @@ test("isLowSignalRecallPrompt filters short acks/follow-ups while preserving rea
     "继续",
     "好的",
     "好",
+    "好的继续",
+    "嗯好的",
+    "收到谢谢",
+    "可以开始吧",
+    "没问题改吧",
     "修改并且验证",
     "已经执行了，你再看看",
     "你可以优化一下",
@@ -404,5 +478,194 @@ test("isLowSignalRecallPrompt filters short acks/follow-ups while preserving rea
     "把双库 key 换成新的",
   ]) {
     assert.equal(isLowSignalRecallPrompt(keep), false, `expected recall for: ${keep}`);
+  }
+});
+
+test("hasExplicitRecallIntent distinguishes cross-session intent from mid-session UI/local follow-ups", () => {
+  for (const trigger of [
+    "你可以去gitlab上帮我修改吗",
+    "帮我重新部署，并验证可用",
+    "做好pre-mr审查",
+    "上次说的那个方案是什么",
+    "检查生产环境端口和权限",
+    "看一下 #59 issue 的背景",
+    "viking://user/wuhao/memories/profile.md",
+    "Check the production PostgreSQL port configuration",
+  ]) {
+    assert.equal(hasExplicitRecallIntent(trigger), true, `expected intent trigger for: ${trigger}`);
+  }
+
+  for (const skip of [
+    "不好看，还是改成卡片的样式好了",
+    "单位选择这里能否做一个收起拉开的效果",
+    "每个卡片下面的其余口径是什么意思",
+    "把这两个按钮改成左右排列",
+    "你测试下youtube能否访问",
+  ]) {
+    assert.equal(hasExplicitRecallIntent(skip), false, `expected no mid-session intent for: ${skip}`);
+  }
+});
+
+test("purifyRecallContext strips non-leaf boilerplate, deduplicates seen URIs, and caps bullets per source", () => {
+  const combined = `<openviking-context source="auto-recall" format="digest">
+<openviking-read-source name="local">
+OpenViking source: local. Use MCP _ov_source="local" for follow-up reads.
+OpenViking memory digest:
+- [resources] User-level persistent data storage (viking://user/wuhao)
+- [skills] Access when the current User needs tasks (viking://user/wuhao/skills)
+- [entities] Overview stub (viking://user/wuhao/memories/entities/.overview.md)
+- [preferences] Pref A (viking://user/wuhao/memories/preferences/a.md)
+- [preferences] Pref B (viking://user/wuhao/memories/preferences/b.md)
+- [preferences] Pref C (viking://user/wuhao/memories/preferences/c.md)
+- [preferences] Pref D (viking://user/wuhao/memories/preferences/d.md)
+
+More detail: use the OpenViking MCP read/search tools with the cited viking:// URI if needed.
+</openviking-read-source>
+
+<openviking-read-source name="team">
+OpenViking source: team. Use MCP _ov_source="team" for follow-up reads.
+OpenViking memory digest:
+- [events] Date folder stub (viking://user/wuhao/peers/p/memories/events/2026/12/17)
+- [events] Already seen event (viking://user/wuhao/peers/p/memories/events/2026/12/17/seen.md)
+
+More detail: use the OpenViking MCP read/search tools with the cited viking:// URI if needed.
+</openviking-read-source>
+</openviking-context>`;
+
+  const seen = new Set(["team:viking://user/wuhao/peers/p/memories/events/2026/12/17/seen.md"]);
+  const result = purifyRecallContext(combined, { seenUris: seen, maxBulletsPerSource: 3 });
+
+  assert.ok(result.context.includes('<openviking-read-source name="local">'));
+  assert.ok(!result.context.includes('<openviking-read-source name="team">'), "empty source block after filtering must be omitted");
+  assert.ok(result.context.includes("Pref A"));
+  assert.ok(result.context.includes("Pref B"));
+  assert.ok(result.context.includes("Pref C"));
+  assert.ok(!result.context.includes("Pref D"), "must cap at 3 bullets per source");
+  assert.ok(!result.context.includes("User-level persistent data storage"), "root dir stub must be removed");
+  assert.ok(!result.context.includes(".overview.md"), "overview stub must be removed");
+  assert.deepEqual(result.injectedUris, [
+    "local:viking://user/wuhao/memories/preferences/a.md",
+    "local:viking://user/wuhao/memories/preferences/b.md",
+    "local:viking://user/wuhao/memories/preferences/c.md",
+  ]);
+
+  // Second pass with Turn 1's injected URIs surfaces the remaining unseen leaf (Pref D)
+  const afterTurn1 = purifyRecallContext(combined, {
+    seenUris: new Set([...seen, ...result.injectedUris]),
+    maxBulletsPerSource: 3,
+  });
+  assert.ok(afterTurn1.context.includes("Pref D"));
+  assert.deepEqual(afterTurn1.injectedUris, ["local:viking://user/wuhao/memories/preferences/d.md"]);
+
+  // Passing every leaf URI as seen must collapse to empty string
+  const allSeen = new Set([...seen, ...result.injectedUris, ...afterTurn1.injectedUris]);
+  const emptyRes = purifyRecallContext(combined, { seenUris: allSeen, maxBulletsPerSource: 3 });
+  assert.equal(emptyRes.context, "");
+  assert.deepEqual(emptyRes.injectedUris, []);
+});
+
+test("mcp-proxy.mjs runs upstream proxy in-process without spawning a second Node process", async () => {
+  const server = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    res.setHeader("Content-Type", "application/json");
+    if (req.url === "/mcp") {
+      res.end(JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        result: {
+          protocolVersion: "2024-11-05",
+          capabilities: {},
+          serverInfo: { name: "openviking-mock", version: "1.0.0" },
+        },
+      }));
+      return;
+    }
+    res.end(JSON.stringify({ status: "ok" }));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+
+  const tempHome = await mkdtemp(join(tmpdir(), "ov-agy-mcp-"));
+  const ovDir = join(tempHome, ".openviking");
+  const cliConfPath = join(ovDir, "ovcli.conf");
+
+  try {
+    await mkdir(ovDir, { recursive: true });
+    await writeFile(cliConfPath, JSON.stringify({ url: `http://127.0.0.1:${port}`, api_key: "test-key" }), { mode: 0o600 });
+
+    const proxyPath = join(PLUGIN_ROOT, "servers", "mcp-proxy.mjs");
+    const child = spawn(process.execPath, [proxyPath], {
+      cwd: PLUGIN_ROOT,
+      env: {
+        ...process.env,
+        HOME: tempHome,
+        OPENVIKING_CLI_CONFIG_FILE: cliConfPath,
+        OPENVIKING_CREDENTIAL_SOURCE: "cli",
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    try {
+      const responseLine = await new Promise((resolve, reject) => {
+        let buf = "";
+        let stderr = "";
+        const timer = setTimeout(() => reject(new Error(`mcp-proxy timeout; stderr=${stderr}`)), 8000);
+        child.stderr.on("data", (chunk) => { stderr += chunk.toString("utf8"); });
+        child.stdout.on("data", (chunk) => {
+          buf += chunk.toString("utf8");
+          const nl = buf.indexOf("\n");
+          if (nl >= 0) {
+            clearTimeout(timer);
+            resolve(buf.slice(0, nl));
+          }
+        });
+        child.on("error", (err) => { clearTimeout(timer); reject(err); });
+        child.on("exit", (code) => {
+          clearTimeout(timer);
+          reject(new Error(`mcp-proxy exited early (${code}); stderr=${stderr}`));
+        });
+
+        const initReq = JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2024-11-05",
+            capabilities: {},
+            clientInfo: { name: "test-client", version: "1.0.0" },
+          },
+        });
+        child.stdin.write(initReq + "\n");
+      });
+
+      const parsed = JSON.parse(responseLine);
+      assert.equal(parsed.id, 1);
+      assert.ok(parsed.result?.serverInfo?.name, "initialize must return MCP serverInfo");
+
+      // Confirm no child Node process was spawned under the wrapper PID
+      const psOut = await new Promise((resolve) => {
+        const ps = spawn("ps", ["-o", "pid=", "--ppid", String(child.pid)]);
+        let out = "";
+        ps.stdout.on("data", (c) => { out += c.toString("utf8"); });
+        ps.on("close", (code) => {
+          if (code === 0) {
+            resolve(out.trim());
+            return;
+          }
+          // macOS ps does not support --ppid; fall back to pgrep -P
+          const pg = spawn("pgrep", ["-P", String(child.pid)]);
+          let pout = "";
+          pg.stdout.on("data", (c) => { pout += c.toString("utf8"); });
+          pg.on("close", () => resolve(pout.trim()));
+        });
+      });
+      assert.equal(psOut, "", `expected single Node process, found child PIDs: ${psOut}`);
+    } finally {
+      child.kill("SIGTERM");
+    }
+  } finally {
+    server.close();
+    await rm(tempHome, { recursive: true, force: true });
   }
 });
