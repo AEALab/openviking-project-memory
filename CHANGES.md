@@ -26,6 +26,16 @@ Modified/added runtime and test files:
 
 Package metadata and installation documentation are community-specific. Upstream notices are retained; see NOTICE.md.
 
+npm 0.4.1 / antigravity-memory-plugin 0.7.7-project.12 (2026-12-17):
+Optimize Antigravity `PreInvocation` auto-recall latency and context hygiene:
+add `isLowSignalRecallPrompt` to skip short acknowledgements and generic
+follow-ups (opt-out via `OPENVIKING_RECALL_SKIP_LOW_SIGNAL=0`) while
+preserving prompts with concrete recall signals; deduplicate consecutive
+identical prompts per session (`recall-dedup/<sessionId>.json`) so async
+subagent/background-task wakeups that reset `invocationNum` to `0` do not
+repeat recall; and tighten default combined-read budgets
+(`OPENVIKING_TIMEOUT_MS=3500`, `OPENVIKING_RECALL_TIMEOUT_MS=6000`).
+
 npm 0.4.0 / claude-memory-plugin 0.7.7-project.11 (2026-12-17):
 Add `claude-memory-plugin/` and `openviking-project-memory install-claude` for
 full Claude Code support (including standalone Claude Code CLI and T3 Code's

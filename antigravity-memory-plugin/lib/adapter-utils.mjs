@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -41,10 +42,10 @@ export function buildUpstreamEnv(env = process.env, extra = {}) {
     // Default off on Antigravity so single-library recall does not spawn `codex exec`
     // unless the user explicitly enables it with OPENVIKING_RECALL_COMPRESS=1.
     OPENVIKING_RECALL_COMPRESS: env.OPENVIKING_RECALL_COMPRESS ?? "0",
-    // Keep per-request and recall budgets well inside Antigravity's hook timeout
-    // so one stalled source in combined mode cannot discard healthy source results.
-    OPENVIKING_TIMEOUT_MS: env.OPENVIKING_TIMEOUT_MS ?? "6000",
-    OPENVIKING_RECALL_TIMEOUT_MS: env.OPENVIKING_RECALL_TIMEOUT_MS ?? "15000",
+    // Keep per-request and recall budgets tight so one stalled source in combined
+    // mode cannot cause multi-second stalls on every turn.
+    OPENVIKING_TIMEOUT_MS: env.OPENVIKING_TIMEOUT_MS ?? "3500",
+    OPENVIKING_RECALL_TIMEOUT_MS: env.OPENVIKING_RECALL_TIMEOUT_MS ?? "6000",
     ...extra,
   };
 }
@@ -67,6 +68,89 @@ export function deriveAdapterSessionId(conversationId) {
   const id = String(conversationId || "").trim();
   if (!id) return "";
   return id.startsWith("ag-") ? id : `ag-${id}`;
+}
+
+const STRONG_RECALL_SIGNAL_RE = new RegExp(
+  [
+    "viking://",
+    "https?://",
+    "#\\d+",
+    "\\b\\d{1,3}(?:\\.\\d{1,3}){3}\\b",
+    "(?:^|\\s|[\"'`(])(?:~?/|\\.{1,2}/)\\S+",
+    "\\.[a-z]{2,5}\\b",
+    "上次|之前|以前|历史|记忆|偏好|习惯|规则|规定|原则|配置|服务器|环境|端口|权限|账号|密码|部署|数据库|仓库|分支|迁移|报错|异常|超时",
+    "\\b(?:key|token|remember|memory|previous|last\\s+time|prefer|history|config|server|deploy|issue|mr|pr|port|db|sql|ssh|env|gitlab|docker)\\b",
+  ].join("|"),
+  "i",
+);
+
+const EN_LOW_SIGNAL_RE = /^(?:ok(?:ay)?|yes|no|y|n|yep|yup|nope|sure|fine|good|great|nice|cool|thanks|thank\s+you|thx|got\s+it|understood|lgtm|approved|continue|proceed|go(?:\s+ahead)?|next|done|retry|try\s+again|do\s+it|fix\s+it|check\s+it|test\s+it|yes\s+do\s+it|ok\s+go\s+ahead|looks\s+good)$/i;
+
+const ZH_LOW_SIGNAL_RE = /^(?:(?:好|好的|好吧|行|行吧|可以|可以的|嗯|嗯嗯|明白|明白了|收到|知道了|了解|谢谢|多谢|感谢|继续|继续吧|开始|开始吧|执行|执行吧|确认|同意|没问题|就这样|按这个来|按你说的来|重试|再试一次|试试|试试看|再试试|再试试看|看看|再看看|你再看看|改吧|修改吧|修吧|修复吧|下一步)|(?:已经(?:执行|完成|改好|修好|弄好|处理|装好|移除|重启|刷新)了?(?:你?再?看看)?)|(?:(?:你|请|帮我|直接|顺便|先|再)?(?:可以|能|帮忙)?(?:优化|修改|改|修复|修|看|检查|验证|测试|试|执行|处理|调整)(?:并|并且|和)?(?:验证|测试|看看|一下|下|看看吧|试试|吧)?){1,2}|(?:(?:本地)?服务)?(?:启动|起来|好了|生效|可以)了吗)$/;
+
+/**
+ * Return true when a user prompt is a short generic acknowledgement,
+ * continuation, or low-information follow-up that should not spend recall
+ * latency or pollute context with unrelated memories.
+ */
+export function isLowSignalRecallPrompt(rawPrompt) {
+  const prompt = String(rawPrompt || "").trim();
+  if (!prompt) return true;
+  if (STRONG_RECALL_SIGNAL_RE.test(prompt)) return false;
+
+  const compact = prompt
+    .replace(/[\s,，.。!！?？;；:：、~～`'"“”‘’()（）\[\]【】]+/g, " ")
+    .trim();
+  if (!compact) return true;
+
+  if (EN_LOW_SIGNAL_RE.test(compact)) return true;
+
+  const noSpaces = compact.replace(/\s+/g, "");
+  if (noSpaces.length <= 18 && ZH_LOW_SIGNAL_RE.test(noSpaces)) return true;
+
+  // Very short CJK-only utterances without Latin identifiers or numbers (e.g. "好", "继续", "看下")
+  if (noSpaces.length <= 3 && !/[a-z0-9]/i.test(noSpaces)) return true;
+
+  return false;
+}
+
+export function hashRecallPrompt(prompt) {
+  const normalized = String(prompt || "").trim().replace(/\s+/g, " ");
+  return createHash("sha256").update(normalized).digest("hex");
+}
+
+function getRecallDedupPath(sessionId, env = process.env) {
+  const safeId = String(sessionId || "").replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 120);
+  if (!safeId) return "";
+  return join(getAntigravityStateDir(env), "recall-dedup", `${safeId}.json`);
+}
+
+export function isDuplicateRecallPrompt(sessionId, promptHash, env = process.env) {
+  if (!sessionId || !promptHash) return false;
+  try {
+    const filePath = getRecallDedupPath(sessionId, env);
+    if (!filePath || !existsSync(filePath)) return false;
+    const data = JSON.parse(readFileSync(filePath, "utf8"));
+    return data?.lastPromptHash === promptHash;
+  } catch {
+    return false;
+  }
+}
+
+export function recordRecallPrompt(sessionId, promptHash, env = process.env) {
+  if (!sessionId || !promptHash) return;
+  try {
+    const filePath = getRecallDedupPath(sessionId, env);
+    if (!filePath) return;
+    mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
+    writeFileSync(
+      filePath,
+      JSON.stringify({ lastPromptHash: promptHash, updatedAt: Date.now() }) + "\n",
+      { mode: 0o600 },
+    );
+  } catch {
+    // Best-effort dedup state must never break recall.
+  }
 }
 
 export async function readStdinText(stream = process.stdin) {

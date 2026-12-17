@@ -5,7 +5,11 @@ import {
   buildSystemMessageInjection,
   buildUpstreamEnv,
   deriveAdapterSessionId,
+  hashRecallPrompt,
+  isDuplicateRecallPrompt,
+  isLowSignalRecallPrompt,
   readStdinText,
+  recordRecallPrompt,
   resolveUpstreamPluginRoot,
   resolveWorkspaceCwd,
   runUpstreamScript,
@@ -41,8 +45,24 @@ async function main() {
     return;
   }
 
+  const skipLowSignal = !["0", "false", "no", "off"].includes(
+    String(process.env.OPENVIKING_RECALL_SKIP_LOW_SIGNAL ?? "1").trim().toLowerCase(),
+  );
+  if (skipLowSignal && isLowSignalRecallPrompt(prompt)) {
+    appendAdapterLog("pre-invocation", "skip", { reason: "low_signal_prompt", promptChars: prompt.length });
+    writeJson({});
+    return;
+  }
+
   const workspaceCwd = resolveWorkspaceCwd(input);
   const sessionId = deriveAdapterSessionId(input.conversationId || input.session_id || "");
+  const promptHash = hashRecallPrompt(prompt);
+  if (isDuplicateRecallPrompt(sessionId, promptHash)) {
+    appendAdapterLog("pre-invocation", "skip", { reason: "duplicate_prompt", sessionId, promptChars: prompt.length });
+    writeJson({});
+    return;
+  }
+
   const upstreamRoot = resolveUpstreamPluginRoot();
   const scriptPath = join(upstreamRoot, "scripts", "auto-recall.mjs");
 
@@ -67,6 +87,8 @@ async function main() {
     writeJson({});
     return;
   }
+
+  recordRecallPrompt(sessionId, promptHash);
 
   const additionalContext = result.json?.hookSpecificOutput?.additionalContext || "";
   appendAdapterLog("pre-invocation", "done", {

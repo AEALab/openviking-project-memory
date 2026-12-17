@@ -1,6 +1,6 @@
 {
   "name": "openviking-memory",
-  "version": "0.7.7-project.10",
+  "version": "0.7.7-project.12",
   "description": "Antigravity & T3 Code adapter for OpenViking Project Memory (project write routing, single/combined multi-library reads, auto-recall, auto-capture, skills, and MCP).",
   "author": "haowux",
   "repository": "https://github.com/AEALab/openviking-project-memory"

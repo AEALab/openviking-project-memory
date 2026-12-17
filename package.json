@@ -1,6 +1,6 @@
 {
   "name": "@haowux/openviking-project-memory",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Community-enhanced OpenViking memory plugin for Codex, Claude Code, Antigravity, and T3 Code",
   "license": "Apache-2.0",
   "author": "haowux",

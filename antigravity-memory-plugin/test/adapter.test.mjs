@@ -11,6 +11,7 @@ import {
   resolveBestTranscriptPath,
 } from "../lib/transcript-adapter.mjs";
 import {
+  isLowSignalRecallPrompt,
   resolveUpstreamPluginRoot,
   runUpstreamScript,
 } from "../lib/adapter-utils.mjs";
@@ -267,6 +268,55 @@ test("SessionStart, PreInvocation, and Stop hooks speak strict Antigravity proto
     assert.ok(searchReq.body.includes("Which port runs FastAPI?"));
     assert.ok(!searchReq.body.includes("t3_code_instructions"), "T3 instructions must be stripped from recall query");
 
+    // Duplicate prompt at invocationNum === 0 (e.g. async subagent/task wakeup) must be deduplicated
+    const reqCountAfterFirstHit = requests.length;
+    const piDup = await runUpstreamScript(join(HOOKS_DIR, "pre-invocation.mjs"), {
+      cwd: PLUGIN_ROOT,
+      env: baseEnv,
+      stdinPayload: {
+        invocationNum: 0,
+        conversationId: "conv-test-1",
+        cwd: workspaceDir,
+        lastUserInput: "<USER_REQUEST><t3_code_instructions>noise</t3_code_instructions><user_request>Which port runs FastAPI?</user_request></USER_REQUEST>",
+        hookEventName: "PreInvocation",
+      },
+    });
+    assert.equal(piDup.ok, true, piDup.stderr);
+    assert.deepEqual(piDup.json, {}, "duplicate prompt wakeup must skip recall");
+    assert.equal(requests.length, reqCountAfterFirstHit, "duplicate prompt wakeup must not hit OpenViking");
+
+    // Low-signal acknowledgement/continuation prompt must skip recall without hitting OpenViking
+    const piLowSignal = await runUpstreamScript(join(HOOKS_DIR, "pre-invocation.mjs"), {
+      cwd: PLUGIN_ROOT,
+      env: baseEnv,
+      stdinPayload: {
+        invocationNum: 0,
+        conversationId: "conv-test-1",
+        cwd: workspaceDir,
+        lastUserInput: "<USER_REQUEST><user_request>你可以优化一下</user_request></USER_REQUEST>",
+        hookEventName: "PreInvocation",
+      },
+    });
+    assert.equal(piLowSignal.ok, true, piLowSignal.stderr);
+    assert.deepEqual(piLowSignal.json, {}, "low-signal prompt must skip recall");
+    assert.equal(requests.length, reqCountAfterFirstHit, "low-signal prompt must not hit OpenViking");
+
+    // A genuinely new substantive prompt in the same session must still trigger recall
+    const piNewPrompt = await runUpstreamScript(join(HOOKS_DIR, "pre-invocation.mjs"), {
+      cwd: PLUGIN_ROOT,
+      env: baseEnv,
+      stdinPayload: {
+        invocationNum: 0,
+        conversationId: "conv-test-1",
+        cwd: workspaceDir,
+        lastUserInput: "<USER_REQUEST><user_request>Check the production PostgreSQL port configuration</user_request></USER_REQUEST>",
+        hookEventName: "PreInvocation",
+      },
+    });
+    assert.equal(piNewPrompt.ok, true, piNewPrompt.stderr);
+    assert.ok(Array.isArray(piNewPrompt.json?.injectSteps), "new substantive prompt must recall");
+    assert.ok(requests.length > reqCountAfterFirstHit);
+
     const transcriptPath = join(transcriptDir, "transcript.jsonl");
     const fullTranscriptPath = join(transcriptDir, "transcript_full.jsonl");
     await writeFile(transcriptPath, JSON.stringify({ step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", content: "truncated" }) + "\n");
@@ -321,5 +371,38 @@ test("SessionStart, PreInvocation, and Stop hooks speak strict Antigravity proto
   } finally {
     server.close();
     await rm(tempHome, { recursive: true, force: true });
+  }
+});
+
+test("isLowSignalRecallPrompt filters short acks/follow-ups while preserving real queries", () => {
+  for (const skip of [
+    "继续",
+    "好的",
+    "好",
+    "修改并且验证",
+    "已经执行了，你再看看",
+    "你可以优化一下",
+    "再试试看",
+    "ok",
+    "LGTM",
+    "go ahead",
+    "continue",
+    "yes, do it",
+    "服务启动了吗",
+  ]) {
+    assert.equal(isLowSignalRecallPrompt(skip), true, `expected skip for: ${skip}`);
+  }
+
+  for (const keep of [
+    "FastAPI port?",
+    "检查 MR 操作权限",
+    "查看 #59",
+    "去服务器上看看正式环境的大模型报错",
+    "上次的配置在哪",
+    "fix auth bug in login.py",
+    "viking://user/wuhao/memories/profile.md",
+    "把双库 key 换成新的",
+  ]) {
+    assert.equal(isLowSignalRecallPrompt(keep), false, `expected recall for: ${keep}`);
   }
 });

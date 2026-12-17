@@ -61,7 +61,7 @@ export function verifyPackage(directory) {
     "claude-memory-plugin/hooks/run-node.sh"]) requireFile(path);
   const agyManifest = readJson(requireFile("antigravity-memory-plugin/plugin.json"));
   assert.equal(agyManifest.name, "openviking-memory");
-  assert.equal(agyManifest.version, "0.7.7-project.10");
+  assert.equal(agyManifest.version, "0.7.7-project.12");
   const agyHooks = readJson(requireFile("antigravity-memory-plugin/hooks.json"))["openviking-memory"];
   const agyHookScripts = { SessionStart: "session-start.mjs", PreInvocation: "pre-invocation.mjs", Stop: "stop.mjs" };
   assert.deepEqual(Object.keys(agyHooks).sort(), Object.keys(agyHookScripts).sort());
