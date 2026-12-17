@@ -590,6 +590,94 @@ test("pruneStaleRecallStates removes recall-dedup files older than 30 days while
   }
 });
 
+test("PreInvocation does not lock recalledOnce when Turn 1 returns empty due to backend outage", async () => {
+  let healthy = false;
+  const server = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    res.setHeader("Content-Type", "application/json");
+    if (!healthy) {
+      res.statusCode = 503;
+      res.end(JSON.stringify({ status: "error", error: { message: "unavailable" } }));
+      return;
+    }
+    if (req.url === "/health") {
+      res.end(JSON.stringify({ status: "ok" }));
+      return;
+    }
+    if (req.url === "/api/v1/search/search") {
+      res.end(JSON.stringify({
+        status: "ok",
+        result: {
+          rendered: "- [fact] Recovered memory (viking://user/dev/memories/recovered.md)",
+          entries: [{ uri: "viking://user/dev/memories/recovered.md", category: "fact", score: 0.9, text: "Recovered memory" }],
+        },
+      }));
+      return;
+    }
+    res.statusCode = 404;
+    res.end(JSON.stringify({ status: "error" }));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+
+  const tempHome = await mkdtemp(join(tmpdir(), "ov-agy-outage-"));
+  const workspaceDir = join(tempHome, "proj");
+  const stateDir = join(tempHome, "state");
+  const ovDir = join(tempHome, ".openviking");
+  const cliConfPath = join(ovDir, "ovcli.conf");
+
+  try {
+    await mkdir(workspaceDir, { recursive: true });
+    await mkdir(ovDir, { recursive: true });
+    await writeFile(cliConfPath, JSON.stringify({ url: `http://127.0.0.1:${port}`, api_key: "test-key" }), { mode: 0o600 });
+
+    const baseEnv = {
+      ...process.env,
+      HOME: tempHome,
+      OPENVIKING_CLI_CONFIG_FILE: cliConfPath,
+      OPENVIKING_CREDENTIAL_SOURCE: "cli",
+      OPENVIKING_AGY_STATE_DIR: stateDir,
+      OPENVIKING_RECALL_COMPRESS: "0",
+    };
+
+    // Turn 1 while backend is down returns {} and must NOT mark recalledOnce
+    const t1 = await runUpstreamScript(join(HOOKS_DIR, "pre-invocation.mjs"), {
+      cwd: PLUGIN_ROOT,
+      env: baseEnv,
+      stdinPayload: {
+        invocationNum: 0,
+        conversationId: "conv-outage-1",
+        cwd: workspaceDir,
+        lastUserInput: "Check the widget styling layout",
+        hookEventName: "PreInvocation",
+      },
+    });
+    assert.equal(t1.ok, true, t1.stderr);
+    assert.deepEqual(t1.json, {});
+
+    // Backend recovers; Turn 2 (even without explicit cross-session keywords) must still get Turn-1 recall
+    healthy = true;
+    const t2 = await runUpstreamScript(join(HOOKS_DIR, "pre-invocation.mjs"), {
+      cwd: PLUGIN_ROOT,
+      env: baseEnv,
+      stdinPayload: {
+        invocationNum: 0,
+        conversationId: "conv-outage-1",
+        cwd: workspaceDir,
+        lastUserInput: "Now adjust the card padding slightly",
+        hookEventName: "PreInvocation",
+      },
+    });
+    assert.equal(t2.ok, true, t2.stderr);
+    assert.ok(Array.isArray(t2.json?.injectSteps), "Turn 2 must still recall after Turn 1 outage");
+    assert.ok(t2.json.injectSteps[0].systemMessage.systemMessage.includes("Recovered memory"));
+  } finally {
+    server.close();
+    await rm(tempHome, { recursive: true, force: true });
+  }
+});
+
 test("mcp-proxy.mjs runs upstream proxy in-process without spawning a second Node process", async () => {
   const server = createServer(async (req, res) => {
     const chunks = [];

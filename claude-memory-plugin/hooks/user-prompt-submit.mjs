@@ -87,7 +87,7 @@ async function main() {
     maxBulletsPerSource: resolveMaxBulletsPerSource(process.env),
   });
 
-  if (sessionId) {
+  if (sessionId && rawContext) {
     saveRecallSessionState(sessionId, {
       lastPromptHash: gate.promptHash,
       recalledOnce: true,

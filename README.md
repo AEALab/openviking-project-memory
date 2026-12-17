@@ -333,6 +333,19 @@ openviking-project-memory install-claude
 
 也支持直接以插件目录形式校验或临时加载：`claude plugin validate <packageRoot>/claude-memory-plugin`、`claude --plugin-dir <packageRoot>/claude-memory-plugin`。完成后新建会话或重启 Claude Code 即可生效。
 
+### 自动召回控制与环境变量（Codex / Antigravity / Claude Code 通用）
+
+三端共用 `codex-memory-plugin/scripts/shared/recall-guard.mjs`，默认启用低噪音、低延迟的智能召回与摘要提纯（自动剔除根目录/目录摘要占位项、同会话跨轮 URI 去重、单源最多 3 条、30 天过期 `recall-dedup/` 状态自动清理；Antigravity 与 Claude Code 的 MCP 代理采用同进程单 Node 进程运行）。可通过环境变量按需调整：
+
+- `OPENVIKING_RECALL_MODE`（默认 `smart`）：
+  - `smart`：每个会话首个有效任务轮自动召回；第 2 轮及以后默认跳过，仅在用户消息包含显式跨会话意图（历史、偏好、配置、服务器、权限、Issue/MR、`viking://` 等）时再次触发，其余交由 Agent 按需调用 MCP。
+  - `first-only`：仅首轮自动召回，第 2 轮起全部跳过。
+  - `always`：每轮非低信号、非重复消息都触发自动召回。
+  - `off`：关闭自动召回，仅保留 `SessionStart` 目录索引与 MCP 按需检索。
+- `OPENVIKING_RECALL_SKIP_LOW_SIGNAL`（默认 `1`）：跳过短确认词、通用续写与拼接短句（如 `继续`、`好的继续`、`ok`、`LGTM`、`修改并验证`）；设为 `0` 可关闭该过滤。
+- `OPENVIKING_RECALL_MAX_BULLETS_PER_SOURCE`（默认 `3`）：单库经过目录过滤与跨轮去重后最多保留的记忆条数。
+- `OPENVIKING_TIMEOUT_MS` / `OPENVIKING_RECALL_TIMEOUT_MS`：Antigravity、Claude Code 及 Codex 双库合并召回默认收紧为 `3500` / `6000` ms，防止异常源长期阻塞对话。
+
 ## 9. 开发与回归验证
 
 先运行 `npm ci --ignore-scripts` 安装配置解析依赖，再运行 `npm test` 验证 npm 安装器和包结构。`npm pack` 会先校验清单与 SHA256，再生成发布压缩包。`verify-package.mjs` 对源码和解压后的 npm 包使用相同发布文件清单；Git 元数据、ignore 文件、开发依赖锁、`node_modules/` 和 `dist/` 不参与发布内容校验。
