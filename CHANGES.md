@@ -26,6 +26,21 @@ Modified/added runtime and test files:
 
 Package metadata and installation documentation are community-specific. Upstream notices are retained; see NOTICE.md.
 
+npm 0.4.0 / claude-memory-plugin 0.7.7-project.11 (2026-12-17):
+Add `claude-memory-plugin/` and `openviking-project-memory install-claude` for
+full Claude Code support (including standalone Claude Code CLI and T3 Code's
+Claude Agent). Reuses the bundled `codex-memory-plugin` project write routing,
+single/combined multi-library reads, MCP proxy, and all 4 lifecycle hooks
+(`SessionStart`, `UserPromptSubmit`, async detached `Stop`, and `PreCompact`)
+with isolated Claude session state (`~/.openviking/claude-plugin-state`) and
+logs (`~/.openviking/logs/claude-hooks.log`). The Claude transcript adapter
+filters `isMeta`, `isSidechain`, and `thinking` blocks, strips T3 Code and
+Claude `<system-reminder>` wrappers, and preserves retrieval-omission filters
+for `mcp__openviking-memory__*` tool outputs. `install-claude` merges hooks into
+`~/.claude/settings.json` without disturbing existing user hooks, links all 4
+skills into `~/.claude/skills/`, and registers the stdio MCP server in
+`~/.claude.json` with atomic `0600` backups.
+
 npm 0.3.0 / antigravity-memory-plugin 0.7.7-project.10 (2026-12-17):
 Add `antigravity-memory-plugin/` and `openviking-project-memory install-antigravity`
 to bring the full project write routing, single/combined multi-library reads,

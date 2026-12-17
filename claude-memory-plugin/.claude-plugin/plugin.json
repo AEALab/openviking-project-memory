@@ -1,0 +1,17 @@
+{
+  "name": "openviking-memory",
+  "description": "Claude Code adapter for OpenViking Project Memory (project write routing, single/combined multi-library reads, auto-recall, auto-capture, pre-compact commit, skills, and MCP).",
+  "version": "0.7.7-project.11",
+  "author": {
+    "name": "haowux"
+  },
+  "repository": "https://github.com/AEALab/openviking-project-memory",
+  "license": "Apache-2.0",
+  "keywords": [
+    "openviking",
+    "claude-code",
+    "memory",
+    "plugin",
+    "mcp"
+  ]
+}

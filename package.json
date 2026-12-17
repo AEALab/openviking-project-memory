@@ -1,7 +1,7 @@
 {
   "name": "@haowux/openviking-project-memory",
-  "version": "0.3.0",
-  "description": "Community-enhanced OpenViking memory plugin for Codex, Antigravity, and T3 Code",
+  "version": "0.4.0",
+  "description": "Community-enhanced OpenViking memory plugin for Codex, Claude Code, Antigravity, and T3 Code",
   "license": "Apache-2.0",
   "author": "haowux",
   "repository": {
@@ -18,6 +18,7 @@
   "files": [
     ".agents/plugins/marketplace.json",
     "antigravity-memory-plugin/",
+    "claude-memory-plugin/",
     "codex-memory-plugin/",
     "examples/",
     "scripts/",
@@ -35,7 +36,7 @@
   "scripts": {
     "postinstall": "node scripts/install.mjs --postinstall",
     "prepack": "node verify-package.mjs",
-    "test": "node --test --test-concurrency=1 scripts/*.test.mjs antigravity-memory-plugin/test/*.test.mjs verify-package.test.mjs"
+    "test": "node --test --test-concurrency=1 scripts/*.test.mjs antigravity-memory-plugin/test/*.test.mjs claude-memory-plugin/test/*.test.mjs verify-package.test.mjs"
   },
   "dependencies": {
     "smol-toml": "1.9.1"
@@ -46,6 +47,7 @@
   "keywords": [
     "openviking",
     "codex",
+    "claude-code",
     "antigravity",
     "t3-code",
     "memory",

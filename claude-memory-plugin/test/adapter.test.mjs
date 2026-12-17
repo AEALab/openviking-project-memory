@@ -1,0 +1,236 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import {
+  extractUserPrompt,
+  normalizeClaudeTranscript,
+} from "../lib/transcript-adapter.mjs";
+import {
+  resolveUpstreamPluginRoot,
+  runUpstreamScript,
+} from "../lib/adapter-utils.mjs";
+
+const PLUGIN_ROOT = fileURLToPath(new URL("..", import.meta.url)).replace(/\/$/, "");
+const HOOKS_DIR = join(PLUGIN_ROOT, "hooks");
+
+test("extractUserPrompt strips T3 Code and Claude Code system reminder envelopes", () => {
+  const t3Wrapped = `<t3_code_instructions>rules</t3_code_instructions>
+<user_request>
+Verify database migration script
+</user_request><runtime_info>T3 Code</runtime_info>`;
+  assert.equal(extractUserPrompt(t3Wrapped), "Verify database migration script");
+
+  const withReminder = `<system-reminder>injected context</system-reminder>
+Explain the retry backoff policy`;
+  assert.equal(extractUserPrompt(withReminder), "Explain the retry backoff policy");
+});
+
+test("normalizeClaudeTranscript filters meta/thinking records and preserves OpenViking retrieval redaction", async () => {
+  const transcript = [
+    JSON.stringify({ type: "queue-operation", operation: "enqueue" }),
+    JSON.stringify({
+      type: "user",
+      isMeta: true,
+      message: { role: "user", content: "<local-command-caveat>internal skill text</local-command-caveat>" },
+    }),
+    JSON.stringify({
+      type: "user",
+      isMeta: false,
+      message: { role: "user", content: "Check PostgreSQL connection settings" },
+    }),
+    JSON.stringify({
+      type: "assistant",
+      message: {
+        role: "assistant",
+        content: [
+          { type: "thinking", thinking: "private chain of thought" },
+          { type: "tool_use", id: "toolu_1", name: "mcp__openviking-memory__search", input: { query: "PostgreSQL" } },
+          { type: "tool_use", id: "toolu_2", name: "Bash", input: { command: "echo ok" } },
+        ],
+      },
+    }),
+    JSON.stringify({
+      type: "user",
+      message: {
+        role: "user",
+        content: [
+          {
+            type: "tool_result",
+            tool_use_id: "toolu_1",
+            content: [{ type: "text", text: '<openviking-read-source name="team">recalled memory body</openviking-read-source>' }],
+            is_error: false,
+          },
+          { type: "tool_result", tool_use_id: "toolu_2", content: "ok", is_error: false },
+        ],
+      },
+    }),
+    JSON.stringify({
+      type: "assistant",
+      message: {
+        role: "assistant",
+        content: [{ type: "text", text: "Confirmed PostgreSQL listens on 127.0.0.1:5432." }],
+      },
+    }),
+  ].join("\n");
+
+  const entries = normalizeClaudeTranscript(transcript);
+  assert.equal(entries.length, 6);
+  assert.equal(entries[0].payload.role, "user");
+  assert.equal(entries[1].payload.name, "mcp__openviking-memory__search");
+  assert.equal(entries[3].payload.name, "mcp__openviking-memory__search");
+
+  const upstreamRoot = resolveUpstreamPluginRoot();
+  const captureUtils = await import(pathToFileURL(join(upstreamRoot, "scripts", "capture-utils.mjs")).href);
+  const turns = captureUtils.extractCaptureTurns(entries, { captureAssistantTurns: true });
+
+  const allText = JSON.stringify(turns);
+  assert.ok(allText.includes("Check PostgreSQL connection settings"));
+  assert.ok(allText.includes("Confirmed PostgreSQL listens on 127.0.0.1:5432."));
+  assert.ok(!allText.includes("internal skill text"), "isMeta entries must not be captured");
+  assert.ok(!allText.includes("private chain of thought"), "thinking blocks must not be captured");
+  assert.ok(!allText.includes("recalled memory body"), "OpenViking retrieval output must be redacted");
+  assert.ok(allText.includes("[OpenViking retrieved content omitted from memory capture]"));
+});
+
+test("SessionStart, UserPromptSubmit, Stop, and PreCompact hooks work end-to-end with isolated Claude state", async () => {
+  const requests = [];
+  const server = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const bodyText = Buffer.concat(chunks).toString("utf8");
+    const url = req.url || "";
+    requests.push({ method: req.method, url, body: bodyText });
+
+    res.setHeader("Content-Type", "application/json");
+    if (url === "/health") {
+      res.end(JSON.stringify({ status: "ok" }));
+      return;
+    }
+    if (url.startsWith("/api/v1/content/read") && url.includes("profile.md")) {
+      res.end(JSON.stringify({ status: "ok", result: "User prefers concise technical answers." }));
+      return;
+    }
+    if (url.startsWith("/api/v1/fs/ls")) {
+      res.end(JSON.stringify({ status: "ok", result: [] }));
+      return;
+    }
+    if (url === "/api/v1/search/search") {
+      res.end(JSON.stringify({
+        status: "ok",
+        result: {
+          rendered: "- [fact] API service runs on port 8081 (viking://user/dev/memories/fact.md)",
+          entries: [
+            {
+              uri: "viking://user/dev/memories/fact.md",
+              category: "fact",
+              score: 0.91,
+              text: "API service runs on port 8081",
+            },
+          ],
+        },
+      }));
+      return;
+    }
+    if (url.includes("/messages")) {
+      res.end(JSON.stringify({ status: "ok", result: { added: 1 } }));
+      return;
+    }
+    if (url.includes("/commit")) {
+      res.end(JSON.stringify({ status: "ok", result: { archived: true, trace_id: "tr-cc-1" } }));
+      return;
+    }
+    if (url.startsWith("/api/v1/sessions/")) {
+      res.end(JSON.stringify({ status: "ok", result: { pending_tokens: 120, commit_count: 0, total_message_count: 2 } }));
+      return;
+    }
+    res.statusCode = 404;
+    res.end(JSON.stringify({ status: "error", error: { message: "not found" } }));
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  const tempHome = await mkdtemp(join(tmpdir(), "ov-cc-home-"));
+  const workspaceDir = join(tempHome, "project-beta");
+  const stateDir = join(tempHome, "state");
+  const ovDir = join(tempHome, ".openviking");
+  const cliConfPath = join(ovDir, "ovcli.conf");
+  const transcriptPath = join(tempHome, "claude-session.jsonl");
+
+  try {
+    await mkdir(workspaceDir, { recursive: true });
+    await mkdir(ovDir, { recursive: true });
+    await writeFile(cliConfPath, JSON.stringify({ url: baseUrl, api_key: "test-key" }), { mode: 0o600 });
+
+    const baseEnv = {
+      ...process.env,
+      HOME: tempHome,
+      OPENVIKING_CLI_CONFIG_FILE: cliConfPath,
+      OPENVIKING_CREDENTIAL_SOURCE: "cli",
+      OPENVIKING_CLAUDE_STATE_DIR: stateDir,
+      OPENVIKING_RECALL_COMPRESS: "0",
+      OPENVIKING_WRITE_PATH_ASYNC: "0",
+    };
+
+    // 1. SessionStart
+    const ss = await runUpstreamScript(join(HOOKS_DIR, "session-start.mjs"), {
+      cwd: PLUGIN_ROOT,
+      env: baseEnv,
+      stdinPayload: { source: "startup", session_id: "sess-1", cwd: workspaceDir },
+    });
+    assert.equal(ss.ok, true, ss.stderr);
+    assert.equal(ss.json?.hookSpecificOutput?.hookEventName, "SessionStart");
+    assert.ok(ss.json.hookSpecificOutput.additionalContext.includes("User prefers concise technical answers."));
+
+    // 2. UserPromptSubmit
+    const ups = await runUpstreamScript(join(HOOKS_DIR, "user-prompt-submit.mjs"), {
+      cwd: PLUGIN_ROOT,
+      env: baseEnv,
+      stdinPayload: {
+        session_id: "sess-1",
+        cwd: workspaceDir,
+        prompt: "<t3_code_instructions>ignore</t3_code_instructions><user_request>Which port runs the API service?</user_request>",
+      },
+    });
+    assert.equal(ups.ok, true, ups.stderr);
+    assert.equal(ups.json?.hookSpecificOutput?.hookEventName, "UserPromptSubmit");
+    assert.ok(ups.json.hookSpecificOutput.additionalContext.includes("API service runs on port 8081"));
+    const searchReq = requests.find((r) => r.url === "/api/v1/search/search");
+    assert.ok(searchReq && searchReq.body.includes("Which port runs the API service?"));
+    assert.ok(!searchReq.body.includes("t3_code_instructions"));
+
+    // 3. Stop
+    await writeFile(transcriptPath, [
+      JSON.stringify({ type: "user", message: { role: "user", content: "Remember API service runs on port 8081" } }),
+      JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "Noted, port 8081." }] } }),
+    ].join("\n") + "\n");
+
+    const stop = await runUpstreamScript(join(HOOKS_DIR, "stop.mjs"), {
+      cwd: PLUGIN_ROOT,
+      env: baseEnv,
+      stdinPayload: { session_id: "sess-1", cwd: workspaceDir, transcript_path: transcriptPath },
+    });
+    assert.equal(stop.ok, true, stop.stderr);
+    assert.deepEqual(stop.json, {});
+    const msgReqs = requests.filter((r) => r.url.includes("/messages"));
+    assert.ok(msgReqs.length >= 1);
+    assert.ok(msgReqs[0].url.includes("cx-cc-sess-1"));
+
+    // 4. PreCompact commits the open session
+    const preCompact = await runUpstreamScript(join(HOOKS_DIR, "pre-compact.mjs"), {
+      cwd: PLUGIN_ROOT,
+      env: baseEnv,
+      stdinPayload: { session_id: "sess-1", cwd: workspaceDir, transcript_path: transcriptPath, trigger: "auto" },
+    });
+    assert.equal(preCompact.ok, true, preCompact.stderr);
+    assert.ok(requests.some((r) => r.url.includes("/sessions/cx-cc-sess-1/commit")), "PreCompact must commit session");
+  } finally {
+    server.close();
+    await rm(tempHome, { recursive: true, force: true });
+  }
+});

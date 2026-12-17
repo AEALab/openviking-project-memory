@@ -1,6 +1,6 @@
 # OpenViking Project Memory
 
-这是基于 OpenViking Codex memory plugin 0.7.7 的社区扩展版，npm 包名为 `@haowux/openviking-project-memory`，当前源码的 npm 包版本为 `0.3.0`，内置 Codex 插件版本 `0.7.7-project.9` 及 Antigravity / T3 Code 适配插件版本 `0.7.7-project.10`。支持按工作目录选择单库或双库读取，写入仍按项目隔离，支持 Codex、Antigravity 与 T3 Code。本包不是官方发布版。
+这是基于 OpenViking Codex memory plugin 0.7.7 的社区扩展版，npm 包名为 `@haowux/openviking-project-memory`，当前源码的 npm 包版本为 `0.4.0`，内置 Codex（`0.7.7-project.9`）、Antigravity / T3 Code（`0.7.7-project.10`）与 Claude Code（`0.7.7-project.11`）三端适配插件。支持按工作目录选择单库或双库读取，写入仍按项目隔离，支持 Codex、Claude Code、Antigravity 与 T3 Code。本包不是官方发布版。
 
 包内提供完整插件源码、测试、安装目录描述和配置模板。没有任何使用者的真实 Key、个人路径、团队内网地址、会话记录或记忆数据。
 
@@ -314,7 +314,26 @@ openviking-project-memory install-antigravity
 
 完成后新建会话或重启 Antigravity / T3 Code 即可生效。可使用 `agy plugin validate <packageRoot>/antigravity-memory-plugin --strict`、`agy plugin list --json` 和 `ov-memory status` 核对状态。
 
-## 8. 开发与回归验证
+## 8. Claude Code 接入
+
+本包内置 `claude-memory-plugin/` 适配层，与 Codex 保持完整的 4 生命周期对齐（`SessionStart`、`UserPromptSubmit`、异步 detach `Stop`、`PreCompact`），直接复用 `~/.openviking/` 下的项目写路由和单/双库读取配置，状态目录（`~/.openviking/claude-plugin-state`）和日志（`~/.openviking/logs/claude-hooks.log`）独立隔离。
+
+全局安装本包后，运行以下命令即可自动完成 Claude Code 注册：
+
+```sh
+openviking-project-memory install-claude
+```
+
+注册行为说明：
+
+- **Hooks**：幂等合并 4 个生命周期 hooks 到 `~/.claude/settings.json`，保留已有其他 hooks（修改前自动生成 `0600` 备份）。
+- **Skills**：在 `~/.claude/skills/` 下软链 4 个记忆技能（`openviking-memory`、`ov-experience-memory`、`ov-memory`、`ov-memory-doctor`）。
+- **MCP**：在 `~/.claude.json` 注册 `openviking-memory` stdio MCP（保留其他配置与 MCP，修改前自动生成 `0600` 备份），不固定 `cwd`，自动按当前项目目录路由。
+- **Transcript 过滤**：自动跳过 `isMeta` / `isSidechain` / `thinking` 块与系统提示词包装，保留 `mcp__openviking-memory__*` 检索结果的自动脱敏过滤。
+
+也支持直接以插件目录形式校验或临时加载：`claude plugin validate <packageRoot>/claude-memory-plugin`、`claude --plugin-dir <packageRoot>/claude-memory-plugin`。完成后新建会话或重启 Claude Code 即可生效。
+
+## 9. 开发与回归验证
 
 先运行 `npm ci --ignore-scripts` 安装配置解析依赖，再运行 `npm test` 验证 npm 安装器和包结构。`npm pack` 会先校验清单与 SHA256，再生成发布压缩包。`verify-package.mjs` 对源码和解压后的 npm 包使用相同发布文件清单；Git 元数据、ignore 文件、开发依赖锁、`node_modules/` 和 `dist/` 不参与发布内容校验。
 
@@ -347,7 +366,7 @@ node --test --test-concurrency=1 codex-memory-plugin/scripts/read-routing.test.m
 
 分发保留完整源码、上游归属与修改说明。上游 examples 目录的 Apache-2.0 许可及归属说明见 `LICENSE` 和 `NOTICE.md`，历史来源核对记录见 `upstream-provenance.json`。
 
-## 9. 发布版本与源码对应
+## 10. 发布版本与源码对应
 
 GitHub 仓库中的已提交源码是 npm 发布的基础。每个 npm 版本对应同名 Git 标签，例如 `0.1.0` 对应 `v0.1.0`；标签定位到唯一 Git 提交，便于检查和恢复该版本代码。
 
