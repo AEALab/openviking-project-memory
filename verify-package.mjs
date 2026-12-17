@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const EXPECTED_FILE_COUNT = 105; // Updated together with the npm release file manifest.
+const EXPECTED_FILE_COUNT = 122; // Updated together with the npm release file manifest.
 
 export function verifyPackage(directory) {
   const root = resolve(directory);
@@ -48,9 +48,29 @@ export function verifyPackage(directory) {
   assert.equal(npm.scripts.postinstall, "node scripts/install.mjs --postinstall");
   assert.equal(npm.publishConfig.access, "public");
   for (const path of ["LICENSE", "NOTICE.md", "README.md", "ov-memory.mjs",
-    "openviking-project-memory.mjs", "scripts/install.mjs", "scripts/codex-config.mjs", "scripts/setup-after-install.mjs",
+    "openviking-project-memory.mjs", "scripts/install.mjs", "scripts/install-antigravity.mjs",
+    "scripts/codex-config.mjs", "scripts/setup-after-install.mjs",
     "codex-memory-plugin/scripts/ov-memory.mjs", "codex-memory-plugin/scripts/read-routing.mjs",
-    "codex-memory-plugin/servers/combined-read.mjs"]) requireFile(path);
+    "codex-memory-plugin/servers/combined-read.mjs",
+    "antigravity-memory-plugin/lib/adapter-utils.mjs", "antigravity-memory-plugin/lib/transcript-adapter.mjs",
+    "antigravity-memory-plugin/scripts/ov-memory.mjs", "antigravity-memory-plugin/servers/mcp-proxy.mjs",
+    "antigravity-memory-plugin/hooks/run-node.sh"]) requireFile(path);
+  const agyManifest = readJson(requireFile("antigravity-memory-plugin/plugin.json"));
+  assert.equal(agyManifest.name, "openviking-memory");
+  assert.equal(agyManifest.version, "0.7.7-project.10");
+  const agyHooks = readJson(requireFile("antigravity-memory-plugin/hooks.json"))["openviking-memory"];
+  const agyHookScripts = { SessionStart: "session-start.mjs", PreInvocation: "pre-invocation.mjs", Stop: "stop.mjs" };
+  assert.deepEqual(Object.keys(agyHooks).sort(), Object.keys(agyHookScripts).sort());
+  for (const [event, script] of Object.entries(agyHookScripts)) {
+    assert.equal(agyHooks[event][0].command, "./hooks/run-node.sh ./hooks/" + script,
+      "Invalid Antigravity hook command: " + event);
+    requireFile("antigravity-memory-plugin/hooks/" + script);
+  }
+  for (const name of ["openviking-memory", "ov-experience-memory", "ov-memory", "ov-memory-doctor"]) {
+    const path = requireFile("antigravity-memory-plugin/skills/" + name + "/SKILL.md");
+    assert.ok(readFileSync(pathFor(path), "utf8").startsWith("---\nname: " + name + "\n"),
+      "Invalid Antigravity skill metadata: " + name);
+  }
   const pluginPath = (path) => "codex-memory-plugin/" + path.replace(/^\.\//, "");
   const hooks = readJson(requireFile(pluginPath(manifest.hooks)));
   const hookScripts = { SessionStart: "session-start-commit.mjs", UserPromptSubmit: "auto-recall.mjs",

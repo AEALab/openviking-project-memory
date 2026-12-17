@@ -1,0 +1,25 @@
+{
+  "openviking-memory": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "./hooks/run-node.sh ./hooks/session-start.mjs",
+        "timeout": 45
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "./hooks/run-node.sh ./hooks/pre-invocation.mjs",
+        "timeout": 45
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "./hooks/run-node.sh ./hooks/stop.mjs",
+        "timeout": 30
+      }
+    ]
+  }
+}

@@ -1,0 +1,188 @@
+import { existsSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
+
+/**
+ * Strip T3 Code / Antigravity envelope tags from user prompt text while
+ * preserving the actual human request verbatim.
+ */
+export function extractUserPrompt(rawText) {
+  const input = String(rawText || "");
+  if (!input.trim()) return "";
+
+  // 1. T3 Code wraps the real prompt inside lowercase <user_request>...</user_request>
+  //    nested inside Antigravity's uppercase <USER_REQUEST>...</USER_REQUEST>.
+  //    Match case-sensitively so the outer uppercase tag is not captured.
+  const lowerMatches = [...input.matchAll(/<user_request\b[^>]*>([\s\S]*?)<\/user_request>/g)]
+    .map((m) => m[1].trim())
+    .filter(Boolean);
+  if (lowerMatches.length > 0) {
+    return lowerMatches.join("\n\n").trim();
+  }
+
+  // 2. Standalone Antigravity wraps the real prompt inside <USER_REQUEST>...</USER_REQUEST>.
+  const upperMatches = [...input.matchAll(/<USER_REQUEST\b[^>]*>([\s\S]*?)<\/USER_REQUEST>/g)]
+    .map((m) => stripEnvelopeNoise(m[1]))
+    .filter(Boolean);
+  if (upperMatches.length > 0) {
+    return upperMatches.join("\n\n").trim();
+  }
+
+  // 3. Plain text (e.g. direct prompt or already unwrapped lastUserInput).
+  return stripEnvelopeNoise(input);
+}
+
+function stripEnvelopeNoise(text) {
+  return String(text || "")
+    .replace(/<t3_code_instructions\b[^>]*>[\s\S]*?<\/t3_code_instructions>/gi, " ")
+    .replace(/<runtime_info\b[^>]*>[\s\S]*?<\/runtime_info>/gi, " ")
+    .replace(/<ADDITIONAL_METADATA\b[^>]*>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, " ")
+    .replace(/<USER_SETTINGS_CHANGE\b[^>]*>[\s\S]*?<\/USER_SETTINGS_CHANGE>/gi, " ")
+    .replace(/<SYSTEM_MESSAGE\b[^>]*>[\s\S]*?<\/SYSTEM_MESSAGE>/gi, " ")
+    .replace(/The following is a <SYSTEM_MESSAGE> not actually sent by the user\.[\s\S]*?attention to\.\s*/gi, " ")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+/**
+ * Prefer sibling `transcript_full.jsonl` when Antigravity passes compact
+ * `transcript.jsonl`, so long turns are not pre-truncated before capture.
+ */
+export function resolveBestTranscriptPath(transcriptPath) {
+  const raw = String(transcriptPath || "").trim();
+  if (!raw) return "";
+  if (basename(raw) === "transcript.jsonl") {
+    const fullPath = join(dirname(raw), "transcript_full.jsonl");
+    if (existsSync(fullPath)) return fullPath;
+  }
+  return raw;
+}
+
+function resolveToolCallName(toolCall) {
+  const name = String(toolCall?.name || "").trim();
+  const args = toolCall?.args && typeof toolCall.args === "object" ? toolCall.args : null;
+  // Map Antigravity's generic call_mcp_tool({ ServerName, ToolName }) to
+  // `<server>__<tool>` so OpenViking's capture-utils retrieval filter recognizes
+  // OpenViking MCP read/search outputs and omits them from memory capture.
+  if (name === "call_mcp_tool" && args?.ToolName) {
+    const server = String(args.ServerName || "").trim();
+    const tool = String(args.ToolName || "").trim();
+    return server ? `${server}__${tool}` : tool;
+  }
+  return name || "unknown_tool";
+}
+
+function resolveToolCallArgs(toolCall) {
+  const name = String(toolCall?.name || "").trim();
+  const args = toolCall?.args;
+  if (name === "call_mcp_tool" && args && typeof args === "object" && args.Arguments !== undefined) {
+    return args.Arguments;
+  }
+  return args ?? {};
+}
+
+/**
+ * Parse Antigravity transcript JSONL text and normalize into Codex-compatible
+ * rollout entries accepted by upstream `codex-memory-plugin/scripts/auto-capture.mjs`.
+ */
+export function normalizeAntigravityTranscript(rawContent) {
+  const lines = String(rawContent || "").split(/\r?\n/).filter((l) => l.trim());
+  const rolloutEntries = [];
+  const pendingToolCalls = [];
+
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    let step;
+    try {
+      step = JSON.parse(lines[idx]);
+    } catch {
+      continue;
+    }
+    if (!step || typeof step !== "object") continue;
+
+    const stepIndex = Number.isInteger(step.step_index) ? step.step_index : idx;
+    const source = String(step.source || "").toUpperCase();
+    const type = String(step.type || "").toUpperCase();
+
+    // Skip system-injected steps (including OpenViking's own SessionStart /
+    // PreInvocation systemMessage injections) and checkpoints/errors.
+    if (source === "SYSTEM" || type === "SYSTEM_MESSAGE" || type === "CHECKPOINT" || type === "ERROR_MESSAGE") {
+      continue;
+    }
+
+    if (type === "USER_INPUT" || source === "USER_EXPLICIT") {
+      const promptText = extractUserPrompt(step.content);
+      if (!promptText) continue;
+      rolloutEntries.push({
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: "user",
+          content: [{ type: "input_text", text: promptText }],
+        },
+      });
+      continue;
+    }
+
+    if (type === "PLANNER_RESPONSE") {
+      const text = typeof step.content === "string" ? step.content.trim() : "";
+      if (text) {
+        rolloutEntries.push({
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text }],
+          },
+        });
+      }
+      if (Array.isArray(step.tool_calls)) {
+        for (let i = 0; i < step.tool_calls.length; i += 1) {
+          const tc = step.tool_calls[i];
+          if (!tc || typeof tc !== "object") continue;
+          const callId = `ag-${stepIndex}-${i}`;
+          const toolName = resolveToolCallName(tc);
+          const toolArgs = resolveToolCallArgs(tc);
+          pendingToolCalls.push({ callId, name: toolName });
+          rolloutEntries.push({
+            type: "response_item",
+            payload: {
+              type: "function_call",
+              call_id: callId,
+              name: toolName,
+              arguments: toolArgs,
+            },
+          });
+        }
+      }
+      continue;
+    }
+
+    if (type === "GENERIC" && source === "MODEL") {
+      const matched = pendingToolCalls.shift();
+      const callId = matched?.callId || `ag-generic-${stepIndex}`;
+      const toolName = matched?.name || "tool";
+      const output = typeof step.content === "string"
+        ? step.content
+        : (step.content == null ? "" : JSON.stringify(step.content));
+      rolloutEntries.push({
+        type: "response_item",
+        payload: {
+          type: "function_call_output",
+          call_id: callId,
+          name: toolName,
+          output,
+        },
+      });
+    }
+  }
+
+  return rolloutEntries;
+}
+
+export async function convertAntigravityTranscriptFile(transcriptPath) {
+  const bestPath = resolveBestTranscriptPath(transcriptPath);
+  if (!bestPath || !existsSync(bestPath)) return [];
+  const raw = await readFile(bestPath, "utf8");
+  if (!raw.trim()) return [];
+  return normalizeAntigravityTranscript(raw);
+}

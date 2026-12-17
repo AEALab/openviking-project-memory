@@ -1,6 +1,6 @@
 # OpenViking Project Memory
 
-这是基于 OpenViking Codex memory plugin 0.7.7 的社区扩展版，npm 包名为 `@haowux/openviking-project-memory`，当前源码的 npm 包版本为 `0.2.1`，插件内部版本为 `0.7.7-project.9`。支持按工作目录选择单库或双库读取，写入仍按项目隔离。本包不是官方发布版。
+这是基于 OpenViking Codex memory plugin 0.7.7 的社区扩展版，npm 包名为 `@haowux/openviking-project-memory`，当前源码的 npm 包版本为 `0.3.0`，内置 Codex 插件版本 `0.7.7-project.9` 及 Antigravity / T3 Code 适配插件版本 `0.7.7-project.10`。支持按工作目录选择单库或双库读取，写入仍按项目隔离，支持 Codex、Antigravity 与 T3 Code。本包不是官方发布版。
 
 包内提供完整插件源码、测试、安装目录描述和配置模板。没有任何使用者的真实 Key、个人路径、团队内网地址、会话记录或记忆数据。
 
@@ -292,7 +292,29 @@ chmod 600 "$HOME/.openviking/ovcli.conf" "$HOME/.openviking/read-sources/team.ov
 
 来源与目录规则只在用户目录管理，不允许仓库自行提供新的检索地址。当前写入身份需匹配双库来源之一。共享选库只需维护用户级来源文件；另有项目自定义连接时，也需维护其凭据。
 
-## 7. 开发与回归验证
+## 7. Antigravity 与 T3 Code 接入
+
+本包内置 `antigravity-memory-plugin/` 适配层，直接复用 `codex-memory-plugin/` 的项目写路由、单/双库读取配置（`~/.openviking/ovcli.conf`、`~/.openviking/read-routing.json`、`~/.openviking/project-configs.json`）以及 4 个 Skills 与 MCP 代理，同时与 Codex 状态目录（`~/.openviking/antigravity-plugin-state`）和日志（`~/.openviking/logs/antigravity-hooks.log`）相互隔离。
+
+全局安装本包后，运行以下命令即可同时注册独立 Antigravity（`~/.gemini/config/`）和已检测到的 T3 Code Antigravity 实例：
+
+```sh
+openviking-project-memory install-antigravity
+```
+
+注册行为说明：
+
+- **独立 Antigravity**：在 `~/.gemini/config/plugins/openviking-memory` 建立软链并在 `~/.gemini/config/mcp_config.json` 注册 `openviking-memory` stdio MCP（保留其他 MCP，修改前自动创建 `0600` 备份）。
+- **T3 Code**：在 `~/.t3/userdata/providers/antigravity/*/config/plugins/openviking-memory` 建立软链；若 T3 Code 全局已配置 `openviking-memory` MCP 且 provider 的 `mcp_config.json` 软链指向 `~/.gemini/config/mcp_config.json`，自动解除该软链为空配置以避免重复加载两份同名 MCP。
+- **生命周期映射**：
+  - `SessionStart` → 注入用户画像并清理/提交遗留会话（严格 protojson `injectSteps` 输出）。
+  - `PreInvocation`（仅 `invocationNum === 0`）→ 剥离 T3 Code / Antigravity 外层提示词后执行自动召回并注入 `<openviking-context>`。
+  - `Stop`（异步 detach）→ 读取 `transcript_full.jsonl`，还原用户/助手消息及工具调用（保留 MCP 检索结果自动脱敏过滤），增量追加并按阈值自动 commit。
+- **平台差异**：Antigravity 目前无 `PreCompact` hook，依赖每轮 `Stop` 增量捕获与阈值自动 commit + 下次 `SessionStart` 补提交保障完整性；单库模式默认关闭本地 `codex exec` 召回压缩（如需开启可显式设 `OPENVIKING_RECALL_COMPRESS=1`）。
+
+完成后新建会话或重启 Antigravity / T3 Code 即可生效。可使用 `agy plugin validate <packageRoot>/antigravity-memory-plugin --strict`、`agy plugin list --json` 和 `ov-memory status` 核对状态。
+
+## 8. 开发与回归验证
 
 先运行 `npm ci --ignore-scripts` 安装配置解析依赖，再运行 `npm test` 验证 npm 安装器和包结构。`npm pack` 会先校验清单与 SHA256，再生成发布压缩包。`verify-package.mjs` 对源码和解压后的 npm 包使用相同发布文件清单；Git 元数据、ignore 文件、开发依赖锁、`node_modules/` 和 `dist/` 不参与发布内容校验。
 
@@ -325,7 +347,7 @@ node --test --test-concurrency=1 codex-memory-plugin/scripts/read-routing.test.m
 
 分发保留完整源码、上游归属与修改说明。上游 examples 目录的 Apache-2.0 许可及归属说明见 `LICENSE` 和 `NOTICE.md`，历史来源核对记录见 `upstream-provenance.json`。
 
-## 8. 发布版本与源码对应
+## 9. 发布版本与源码对应
 
 GitHub 仓库中的已提交源码是 npm 发布的基础。每个 npm 版本对应同名 Git 标签，例如 `0.1.0` 对应 `v0.1.0`；标签定位到唯一 Git 提交，便于检查和恢复该版本代码。
 

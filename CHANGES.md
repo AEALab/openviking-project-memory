@@ -26,6 +26,23 @@ Modified/added runtime and test files:
 
 Package metadata and installation documentation are community-specific. Upstream notices are retained; see NOTICE.md.
 
+npm 0.3.0 / antigravity-memory-plugin 0.7.7-project.10 (2026-12-17):
+Add `antigravity-memory-plugin/` and `openviking-project-memory install-antigravity`
+to bring the full project write routing, single/combined multi-library reads,
+skills, MCP proxy, auto-recall, and auto-capture lifecycle to standalone
+Antigravity (`agy`) and T3 Code. The Antigravity adapter translates strict
+protojson hook contracts (`SessionStart`, `PreInvocation` gated on
+`invocationNum === 0`, and async detached `Stop`), forwards workspace `cwd` from
+hook stdin so project routing works even though Antigravity spawns hooks from
+the plugin root, strips T3 Code and Antigravity user-prompt envelopes,
+normalizes Antigravity `transcript_full.jsonl` into OpenViking capture turns
+while keeping retrieval-omission filters active, and isolates Antigravity
+session state (`~/.openviking/antigravity-plugin-state`) and logs from Codex.
+`install-antigravity` registers the plugin and stdio MCP server with private
+`0600` backups and deduplicates symlinked T3 Code `mcp_config.json` when T3 Code
+already configures `openviking-memory` globally. Existing Codex configuration,
+credentials, and `codex-memory-plugin` behavior remain unchanged.
+
 npm 0.2.1 / plugin 0.7.7-project.9 (2026-11-16):
 `openviking-project-memory setup` offers reconfigure libraries and defaults,
 adjust project rules without re-entering connections or changing the default
