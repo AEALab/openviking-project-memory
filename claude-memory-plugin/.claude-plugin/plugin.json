@@ -1,7 +1,7 @@
 {
   "name": "openviking-memory",
   "description": "Claude Code adapter for OpenViking Project Memory (project write routing, single/combined multi-library reads, auto-recall, auto-capture, pre-compact commit, skills, and MCP).",
-  "version": "0.7.7-project.13",
+  "version": "0.7.7-project.14",
   "author": {
     "name": "haowux"
   },

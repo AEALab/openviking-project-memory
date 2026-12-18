@@ -48,10 +48,18 @@
 import { loadConfig } from "./config.mjs";
 import { createLogger } from "./debug-log.mjs";
 import { detectRecallCompressorProfile } from "./recall-compressor-profile.mjs";
-import { clearState, deriveOvSessionId, listStates, loadState, saveState, withSessionLock } from "./session-state.mjs";
+import { clearState, deriveOvSessionId, getStateDir, listStates, loadState, saveState, withSessionLock } from "./session-state.mjs";
 import { buildProfileBlock } from "./shared/profile-inject.mjs";
 import { resolveEffectivePeerId } from "./shared/workspace-peer.mjs";
-import { formatReadSource, loadReadRouting, requestReadJSON } from "./read-routing.mjs";
+import {
+  clearSourceCooldown,
+  formatReadSource,
+  isSourceCoolingDown,
+  loadReadRouting,
+  markSourceCooldown,
+  requestReadJSON,
+  resolveHealthTimeoutMs,
+} from "./read-routing.mjs";
 
 const cfg = loadConfig();
 const { log, logError } = createLogger("session-start", cfg);
@@ -73,7 +81,10 @@ const COMMITTED_TTL_MS = (() => {
 })();
 
 function output(obj) {
-  process.stdout.write(JSON.stringify(obj) + "\n");
+  const line = JSON.stringify(obj) + "\n";
+  // Exit promptly once stdout flushes so aborted/keep-alive undici sockets from
+  // unreachable sources cannot hold the hook process open for 6-10 extra seconds.
+  process.stdout.write(line, () => process.exit(0));
 }
 
 function noop(message) {
@@ -99,7 +110,10 @@ function responseTraceId(body) {
 
 async function requestJSON(path, init = {}, options = {}) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), cfg.captureTimeoutMs);
+  const timeoutMs = Number.isFinite(Number(options.timeoutMs)) && Number(options.timeoutMs) > 0
+    ? Math.floor(Number(options.timeoutMs))
+    : cfg.captureTimeoutMs;
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const headers = { "Content-Type": "application/json" };
     if (cfg.apiKey) {
@@ -120,7 +134,12 @@ async function requestJSON(path, init = {}, options = {}) {
     }
     return { ok: true, status: res.status, result: body.result ?? body, traceId };
   } catch (error) {
-    return { ok: false, status: 0, error: { message: error?.message || String(error) } };
+    return {
+      ok: false,
+      status: 0,
+      timedOut: Boolean(controller.signal.aborted),
+      error: { message: error?.message || String(error) },
+    };
   } finally {
     clearTimeout(timer);
   }
@@ -129,6 +148,22 @@ async function requestJSON(path, init = {}, options = {}) {
 async function fetchJSON(path, init = {}, options = {}) {
   const response = await requestJSON(path, init, options);
   return response.ok ? response.result : null;
+}
+
+async function checkPrimaryHealth(stateDir) {
+  if (isSourceCoolingDown(cfg.baseUrl, { scope: "health", stateDir })) {
+    log("health_cooldown_skip", { baseUrl: cfg.baseUrl });
+    return false;
+  }
+  const res = await requestJSON("/health", {}, { timeoutMs: resolveHealthTimeoutMs(cfg.timeoutMs) });
+  if (res.ok) {
+    clearSourceCooldown(cfg.baseUrl, { scope: "health", stateDir });
+    return true;
+  }
+  if (res.timedOut) {
+    markSourceCooldown(cfg.baseUrl, { scope: "health", stateDir });
+  }
+  return false;
 }
 
 async function commitOvSession(ovSessionId, actorPeerId = activePeerId) {
@@ -181,7 +216,7 @@ function wrapProfileContext(profileBlock) {
   ].join("\n");
 }
 
-async function buildSessionProfileContext(cwd = process.cwd()) {
+async function buildSessionProfileContext(cwd = process.cwd(), { skipPrimary = false, stateDir = getStateDir(cfg) } = {}) {
   if (cfg.noAutoInject) {
     log("skip", { stage: "profile_inject", reason: "disabled" });
     return "";
@@ -191,11 +226,27 @@ async function buildSessionProfileContext(cwd = process.cwd()) {
     if (routing.mode === "combined") {
       const blocks = await Promise.all(routing.sources.map(async (source) => {
         try {
+          if (skipPrimary && source.primary) return "";
+          if (isSourceCoolingDown(source.config.baseUrl, { scope: "health", stateDir })) {
+            log("profile_source_cooldown_skip", { source: source.name });
+            return "";
+          }
           const peerId = resolveEffectivePeerId({ cfg: source.config, cwd }).peerId;
+          const health = await requestReadJSON(source, "/health", {}, {
+            actorPeerId: peerId,
+            timeoutMs: resolveHealthTimeoutMs(source.config.timeoutMs),
+          });
+          if (!health.ok) {
+            if (health.timedOut) {
+              markSourceCooldown(source.config.baseUrl, { scope: "health", stateDir });
+            }
+            return "";
+          }
+          clearSourceCooldown(source.config.baseUrl, { scope: "health", stateDir });
           const deadline = Date.now() + Math.min(cfg.timeoutMs, 15000);
           const request = (path, init, options = {}) => {
             const remaining = deadline - Date.now();
-            if (remaining <= 0) return Promise.resolve({ ok: false, status: 0 });
+            if (remaining <= 0) return Promise.resolve({ ok: false, status: 0, timedOut: true });
             return requestReadJSON(source, path, init, { ...options, actorPeerId: peerId,
               timeoutMs: Math.min(Number(options.timeoutMs) || cfg.timeoutMs, remaining) });
           };
@@ -394,17 +445,19 @@ async function main() {
     logError("compress_profile_detect_uncaught", err);
   }
 
+  const stateDir = getStateDir(cfg);
+
   if (source === "resume") {
-    const health = await fetchJSON("/health");
+    const health = await checkPrimaryHealth(stateDir);
     if (!health) {
       logError("health_check", "server unreachable; skipping profile + archive injection");
       if (loadReadRouting(cfg).mode === "combined") {
-        emitSessionStartOutput({ contexts: [await buildSessionProfileContext(cwd)] });
+        emitSessionStartOutput({ contexts: [await buildSessionProfileContext(cwd, { skipPrimary: true, stateDir })] });
       } else noop();
       return;
     }
     const [profileContext, archiveContext] = await Promise.all([
-      buildSessionProfileContext(cwd),
+      buildSessionProfileContext(cwd, { stateDir }),
       buildResumeArchiveContext(newSessionId),
     ]);
     emitSessionStartOutput({ contexts: [profileContext, archiveContext] });
@@ -420,16 +473,16 @@ async function main() {
     return;
   }
 
-  const health = await fetchJSON("/health");
+  const health = await checkPrimaryHealth(stateDir);
   if (!health) {
     logError("health_check", "server unreachable; skipping profile injection + commit + sweep");
     if (loadReadRouting(cfg).mode === "combined") {
-      emitSessionStartOutput({ contexts: [await buildSessionProfileContext(cwd)] });
+      emitSessionStartOutput({ contexts: [await buildSessionProfileContext(cwd, { skipPrimary: true, stateDir })] });
     } else noop();
     return;
   }
 
-  const profileContext = await buildSessionProfileContext(cwd);
+  const profileContext = await buildSessionProfileContext(cwd, { stateDir });
   const now = Date.now();
   const states = await listStates(cfg);
 

@@ -68,6 +68,8 @@ export function buildUpstreamEnv(env = process.env, extra = {}) {
     // mode cannot cause multi-second stalls on every turn.
     OPENVIKING_TIMEOUT_MS: env.OPENVIKING_TIMEOUT_MS ?? "3500",
     OPENVIKING_RECALL_TIMEOUT_MS: env.OPENVIKING_RECALL_TIMEOUT_MS ?? "6000",
+    OPENVIKING_HEALTH_TIMEOUT_MS: env.OPENVIKING_HEALTH_TIMEOUT_MS ?? "1500",
+    OPENVIKING_MCP_DISCOVERY_TIMEOUT_MS: env.OPENVIKING_MCP_DISCOVERY_TIMEOUT_MS ?? "2500",
     ...extra,
   };
 }

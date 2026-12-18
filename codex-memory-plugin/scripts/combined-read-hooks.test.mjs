@@ -23,7 +23,10 @@ async function fakeServer(name, behavior = "context") {
       res.writeHead(status, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ status: status === 200 ? "ok" : "error", result }));
     };
-    if (url.pathname === "/health") return reply({ healthy: true });
+    if (url.pathname === "/health") {
+      if (behavior === "stall-health") return;
+      return reply({ healthy: true });
+    }
     if (url.pathname === "/api/v1/system/status") return reply({ user: `${name}-user` });
     if (url.pathname === "/api/v1/fs/ls") {
       return reply(url.searchParams.get("uri") === "viking://user"
@@ -247,4 +250,46 @@ test("directory overrides control both recall and startup profile without changi
     assert.ok(team.requests.every((r) => !r.path.includes("/sessions/")));
     assertIdentities(local, "local"); assertIdentities(team, "team");
   });
+});
+
+test("a timed-out secondary enters health cooldown and is skipped immediately on subsequent hooks", async () => {
+  await fixture(async ({ local, team, run, env }) => {
+    env.OPENVIKING_HEALTH_TIMEOUT_MS = "300";
+    env.OPENVIKING_SOURCE_COOLDOWN_MS = "60000";
+    const first = context(await run("session-start-commit.mjs", startupInput));
+    assert.match(first, /local unique profile/);
+    const teamRequestsAfterFirst = team.requests.length;
+    assert.equal(teamRequestsAfterFirst, 1);
+
+    const t0 = Date.now();
+    const secondStart = context(await run("session-start-commit.mjs", startupInput));
+    const secondRecall = context(await run("auto-recall.mjs", recallInput));
+    const elapsed = Date.now() - t0;
+    assert.match(secondStart, /local unique profile/);
+    assert.match(secondRecall, /local unique memory/);
+    assert.equal(team.requests.length, teamRequestsAfterFirst, "cooling-down source must not be probed again");
+    assert.ok(elapsed < 1000, `expected cooldown skips to stay fast, took ${elapsed}ms`);
+  }, { teamBehavior: "stall-health" });
+});
+
+test("a timed-out search enters search cooldown without blocking SessionStart profile injection", async () => {
+  await fixture(async ({ local, team, run, env }) => {
+    env.OPENVIKING_TIMEOUT_MS = "400";
+    env.OPENVIKING_RECALL_TIMEOUT_MS = "1500";
+    env.OPENVIKING_SOURCE_COOLDOWN_MS = "60000";
+    const firstRecall = context(await run("auto-recall.mjs", recallInput));
+    assert.match(firstRecall, /local unique memory/);
+    const teamSearchCount = team.requests.filter((r) => r.path.startsWith("/api/v1/search/")).length;
+    assert.equal(teamSearchCount, 1, "timed-out context search must not fall through to redundant search endpoints");
+
+    // Second recall skips team immediately via search cooldown
+    const secondRecall = context(await run("auto-recall.mjs", { ...recallInput, session_id: "combined-session-2" }));
+    assert.match(secondRecall, /local unique memory/);
+    assert.equal(team.requests.filter((r) => r.path.startsWith("/api/v1/search/")).length, teamSearchCount);
+
+    // SessionStart still reads team profile because health was not cooled down
+    const started = context(await run("session-start-commit.mjs", startupInput));
+    assert.match(started, /local unique profile/);
+    assert.match(started, /team unique profile/);
+  }, { teamBehavior: "stall" });
 });

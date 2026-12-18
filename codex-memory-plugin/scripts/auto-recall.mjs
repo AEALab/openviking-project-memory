@@ -42,7 +42,16 @@ import {
   saveRecallSessionState,
 } from "./shared/recall-guard.mjs";
 import { resolveEffectivePeerId } from "./shared/workspace-peer.mjs";
-import { formatReadSource, loadReadRouting, readIdentity, requestReadJSON } from "./read-routing.mjs";
+import {
+  clearSourceCooldown,
+  formatReadSource,
+  isSourceCoolingDown,
+  loadReadRouting,
+  markSourceCooldown,
+  readIdentity,
+  requestReadJSON,
+  resolveHealthTimeoutMs,
+} from "./read-routing.mjs";
 
 const cfg = loadConfig();
 const { log, logError } = createLogger("auto-recall", cfg);
@@ -53,7 +62,7 @@ let activeCompressor = null;
 let recallDeadline = null;
 const DEFAULT_FINAL_RECALL_CHARS = 6500;
 
-function output(obj, exitAfter = false) {
+function output(obj, exitAfter = true) {
   if (emitted) return;
   emitted = true;
   if (recallDeadline) clearTimeout(recallDeadline);
@@ -125,7 +134,7 @@ recallDeadline.unref?.();
 async function fetchJSON(path, init = {}, options = {}, source = null) {
   if (source) {
     const remainingMs = source.deadline - Date.now();
-    if (remainingMs <= 0) return { ok: false, status: 0 };
+    if (remainingMs <= 0) return { ok: false, status: 0, timedOut: true };
     return requestReadJSON(source, path, init, {
       ...options,
       timeoutMs: Math.min(Number(options.timeoutMs) || source.config.timeoutMs, remainingMs),
@@ -135,7 +144,7 @@ async function fetchJSON(path, init = {}, options = {}, source = null) {
   const controller = new AbortController();
   const timer = setTimeout(
     () => controller.abort(),
-    Math.max(1000, Number(options.timeoutMs) || cfg.timeoutMs),
+    Math.max(200, Number(options.timeoutMs) || cfg.timeoutMs),
   );
   try {
     const headers = { "Content-Type": "application/json" };
@@ -155,7 +164,7 @@ async function fetchJSON(path, init = {}, options = {}, source = null) {
     }
     return { ok: true, result: body.result ?? body };
   } catch {
-    return { ok: false, status: 0 };
+    return { ok: false, status: 0, timedOut: Boolean(controller.signal.aborted) };
   } finally {
     clearTimeout(timer);
   }
@@ -363,12 +372,21 @@ function assembledToRecallResult(rendered, entries) {
   return { context, items };
 }
 
-async function recallViaServerAssembly(query, ovSessionId = "", source = null) {
+async function recallViaServerAssembly(query, ovSessionId = "", source = null, { onTimeout } = {}) {
   const config = source?.config || cfg;
   const peerId = source
     ? resolveEffectivePeerId({ cfg: config, cwd: process.cwd() }).peerId
     : effectivePeer.peerId;
-  const request = source ? (path, init, options) => fetchJSON(path, init, options, source) : fetchJSON;
+  let timedOut = false;
+  const baseRequest = source ? (path, init, options) => fetchJSON(path, init, options, source) : fetchJSON;
+  const request = async (path, init, options) => {
+    const res = await baseRequest(path, init, options);
+    if (res?.timedOut) {
+      timedOut = true;
+      onTimeout?.();
+    }
+    return res;
+  };
   const maxInputChars = config.recallCompress
     ? config.recallCompressMaxInputChars
     : DEFAULT_FINAL_RECALL_CHARS;
@@ -393,6 +411,9 @@ async function recallViaServerAssembly(query, ovSessionId = "", source = null) {
   if (assembled) {
     return assembledToRecallResult(assembled.rendered, assembled.entries);
   }
+  if (timedOut) {
+    return { context: "", items: [], timedOut: true };
+  }
 
   const body = buildRecallEndpointBody(config);
   body.query = query;
@@ -400,6 +421,9 @@ async function recallViaServerAssembly(query, ovSessionId = "", source = null) {
   const result = await postRecall(request, body, { actorPeerId: peerId, log });
   if (!result.ok) {
     log("recall_endpoint_fallback", { status: result.status || 0 });
+    if (timedOut || result.timedOut) {
+      return { context: "", items: [], timedOut: true };
+    }
     return null;
   }
   return assembledToRecallResult(
@@ -627,15 +651,20 @@ async function readRankedMemories(userPrompt, recallSessionId, source = null) {
   }));
 }
 
-async function combinedRecall(userPrompt, recallSessionId, sources) {
+async function combinedRecall(userPrompt, recallSessionId, sources, stateDir) {
   const effectiveBudgetMs = process.env.OPENVIKING_RECALL_TIMEOUT_MS
     ? cfg.recallTimeoutMs
     : Math.min(cfg.recallTimeoutMs, 6000);
   const effectiveSourceTimeoutMs = process.env.OPENVIKING_TIMEOUT_MS
     ? cfg.timeoutMs
     : Math.min(cfg.timeoutMs, 3500);
+  const healthTimeoutMs = resolveHealthTimeoutMs(effectiveSourceTimeoutMs);
   const deadline = Date.now() + Math.floor(effectiveBudgetMs * 0.8);
   const results = await Promise.all(sources.map(async (configuredSource) => {
+    if (isSourceCoolingDown(configuredSource.config.baseUrl, { scope: "search", stateDir })) {
+      log("read_source_cooldown_skip", { source: configuredSource.name });
+      return null;
+    }
     const source = {
       ...configuredSource,
       config: {
@@ -645,10 +674,22 @@ async function combinedRecall(userPrompt, recallSessionId, sources) {
       deadline,
     };
     try {
-      const health = await fetchJSON("/health", {}, {}, source);
-      if (!health.ok) return null;
+      const health = await fetchJSON("/health", {}, { timeoutMs: healthTimeoutMs }, source);
+      if (!health.ok) {
+        if (health.timedOut) {
+          markSourceCooldown(configuredSource.config.baseUrl, { scope: "health", stateDir });
+        }
+        return null;
+      }
+      clearSourceCooldown(configuredSource.config.baseUrl, { scope: "health", stateDir });
       const sessionId = source.primary ? recallSessionId : null;
-      const endpoint = await recallViaServerAssembly(userPrompt, sessionId || "", source);
+      const endpoint = await recallViaServerAssembly(userPrompt, sessionId || "", source, {
+        onTimeout: () => markSourceCooldown(configuredSource.config.baseUrl, { scope: "search", stateDir }),
+      });
+      if (endpoint?.timedOut) return null;
+      if (endpoint !== null) {
+        clearSourceCooldown(configuredSource.config.baseUrl, { scope: "search", stateDir });
+      }
       const items = endpoint === null
         ? await readRankedMemories(userPrompt, sessionId, source)
         : endpoint.items;
@@ -712,11 +753,11 @@ async function main() {
   }
 
   const routing = loadReadRouting(cfg);
+  const stateDir = getStateDir(cfg);
 
   const guardBypassed = process.env.OPENVIKING_RECALL_GUARD_BYPASS === "1";
   let guardState = null;
   if (!guardBypassed) {
-    const stateDir = getStateDir(cfg);
     const gate = evaluateRecallGate({
       prompt: userPrompt,
       sessionId: codexSessionId,
@@ -738,19 +779,37 @@ async function main() {
   }
 
   if (routing.mode === "combined") {
-    emit(await combinedRecall(userPrompt, recallSessionId, routing.sources), guardState);
+    emit(await combinedRecall(userPrompt, recallSessionId, routing.sources, stateDir), guardState);
     return;
   }
 
-  const health = await fetchJSON("/health");
-  if (!health.ok) {
-    logError("health_check", "server unreachable or unhealthy");
+  if (isSourceCoolingDown(cfg.baseUrl, { scope: "search", stateDir })) {
+    log("skip", { stage: "source_cooldown", baseUrl: cfg.baseUrl });
     emit();
     return;
   }
 
-  const endpointRecall = await recallViaServerAssembly(userPrompt, recallSessionId || "");
+  const health = await fetchJSON("/health", {}, { timeoutMs: resolveHealthTimeoutMs(cfg.timeoutMs) });
+  if (!health.ok) {
+    if (health.timedOut) {
+      markSourceCooldown(cfg.baseUrl, { scope: "health", stateDir });
+    }
+    logError("health_check", "server unreachable or unhealthy");
+    emit();
+    return;
+  }
+  clearSourceCooldown(cfg.baseUrl, { scope: "health", stateDir });
+
+  const endpointRecall = await recallViaServerAssembly(userPrompt, recallSessionId || "", null, {
+    onTimeout: () => markSourceCooldown(cfg.baseUrl, { scope: "search", stateDir }),
+  });
+  if (endpointRecall?.timedOut) {
+    log("skip", { stage: "recall_endpoint", reason: "timed out" });
+    emit();
+    return;
+  }
   if (endpointRecall !== null) {
+    clearSourceCooldown(cfg.baseUrl, { scope: "search", stateDir });
     if (!endpointRecall.context && endpointRecall.items.length === 0) {
       log("skip", { stage: "recall_endpoint", reason: "no results" });
       emit();

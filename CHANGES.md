@@ -26,6 +26,25 @@ Modified/added runtime and test files:
 
 Package metadata and installation documentation are community-specific. Upstream notices are retained; see NOTICE.md.
 
+npm 0.4.4 / plugins 0.7.7-project.14 (2026-12-18):
+Eliminate multi-second hook and MCP stalls when one OpenViking library is
+unreachable (packet drop / VPN offline):
+- Flush stdout and call `process.exit(0)` in `session-start-commit.mjs` and
+  `auto-recall.mjs` so aborted undici TCP sockets no longer hold hook processes
+  open for 6-10 extra seconds.
+- Separate short `/health` probe timeouts (`OPENVIKING_HEALTH_TIMEOUT_MS`,
+  default `1500` ms) from capture/search timeouts, skip already-failed primary
+  sources during combined `SessionStart` profile fallback, and stop redundant
+  `/recall` fallback after a context-search timeout.
+- Add shared timeout-only circuit-breaker cooldown (`OPENVIKING_SOURCE_COOLDOWN_MS`,
+  default `60000` ms, stored under `<stateDir>/source-health/cooldown.json`)
+  with separate `health` and `search` scopes so subsequent hooks skip timed-out
+  sources in 0 ms while preserving immediate recovery for fast errors.
+- Add timeout cooldown to combined MCP discovery and runtime tool calls in
+  `combined-read.mjs` (plus `OPENVIKING_MCP_DISCOVERY_TIMEOUT_MS`, default
+  `2500` ms in Antigravity/Claude adapters) so `tools/list` no longer re-stalls
+  immediately after startup discovery.
+
 npm 0.4.3 / plugins 0.7.7-project.13 (2026-12-18):
 Rewrite `README.md` for clearer GitHub and npm readability with a streamlined
 3-step quick start, unified Codex / Antigravity / Claude Code overview tables,

@@ -2,7 +2,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createOpenVikingMcpProxy } from "../scripts/shared/mcp-proxy-core.mjs";
 import { buildMcpProxyConfig, resolveMcpActorPeerId } from "../scripts/shared/mcp-proxy-config.mjs";
-import { formatReadSource, normalizeConnectionUrl, readIdentity } from "../scripts/read-routing.mjs";
+import { formatReadSource, normalizeConnectionUrl, readIdentity, resolveSourceCooldownMs } from "../scripts/read-routing.mjs";
 
 const READ_TOOLS = new Set(["find", "search", "read", "list", "tree", "grep", "glob", "health"]);
 const PROTOCOL = "2025-06-18";
@@ -21,15 +21,24 @@ function sourceProxyConfig(source) {
 function sourceClient(source, fetchImpl, validateConfig) {
   let sequence = 0;
   let ready;
-  const discovery = new AsyncLocalStorage();
+  const requestContext = new AsyncLocalStorage();
   const responses = new Map();
   const proxy = createOpenVikingMcpProxy({
     readConfig: () => sourceProxyConfig(source), loggerFactory: silentLogger,
     fetchImpl: (url, init) => {
-      const discoverySignal = discovery.getStore();
+      const ctx = requestContext.getStore();
+      const discoverySignal = ctx?.discoverySignal;
       const signal = discoverySignal ? AbortSignal.any([init.signal, discoverySignal]) : init.signal;
-      signal.throwIfAborted();
-      return fetchImpl(url, { ...init, signal });
+      if (signal.aborted) {
+        if (ctx) ctx.timedOut = true;
+        signal.throwIfAborted();
+      }
+      return fetchImpl(url, { ...init, signal }).catch((error) => {
+        if (signal.aborted || discoverySignal?.aborted || error?.name === "TimeoutError" || error?.name === "AbortError") {
+          if (ctx) ctx.timedOut = true;
+        }
+        throw error;
+      });
     }, validateConfig,
     stdout: { write(line, callback) {
       const response = JSON.parse(line);
@@ -43,7 +52,11 @@ function sourceClient(source, fetchImpl, validateConfig) {
     await proxy.handleMessage({ jsonrpc: "2.0", id, method, params });
     const response = responses.get(id);
     responses.delete(id);
-    if (!response || response.error) throw new Error("OpenViking source request failed");
+    if (!response || response.error) {
+      const err = new Error("OpenViking source request failed");
+      if (requestContext.getStore()?.timedOut) err.timedOut = true;
+      throw err;
+    }
     return response.result;
   }
   async function initialize() {
@@ -54,15 +67,36 @@ function sourceClient(source, fetchImpl, validateConfig) {
     })().catch((error) => { ready = undefined; throw error; });
     return ready;
   }
+  const discoveryTimeoutMs = (() => {
+    const raw = Number(process.env.OPENVIKING_MCP_DISCOVERY_TIMEOUT_MS);
+    return Number.isFinite(raw) && raw > 0 ? Math.max(500, Math.floor(raw)) : 5000;
+  })();
   return {
     async tools() {
       // Bound the whole discovery sequence so one stalled source cannot exhaust MCP startup time.
-      return discovery.run(AbortSignal.timeout(5000), async () => {
-        await initialize();
-        return (await rpc("tools/list")).tools || [];
+      const ctx = { discoverySignal: AbortSignal.timeout(discoveryTimeoutMs), timedOut: false };
+      return requestContext.run(ctx, async () => {
+        try {
+          await initialize();
+          return (await rpc("tools/list")).tools || [];
+        } catch (error) {
+          if (ctx.timedOut || ctx.discoverySignal.aborted) error.timedOut = true;
+          throw error;
+        }
       });
     },
-    async call(name, args) { await initialize(); return rpc("tools/call", { name, arguments: args }); },
+    async call(name, args) {
+      const ctx = { discoverySignal: null, timedOut: false };
+      return requestContext.run(ctx, async () => {
+        try {
+          await initialize();
+          return await rpc("tools/call", { name, arguments: args });
+        } catch (error) {
+          if (ctx.timedOut) error.timedOut = true;
+          throw error;
+        }
+      });
+    },
     close: () => proxy.closeSession(),
   };
 }
@@ -89,6 +123,9 @@ export async function createCombinedReadProxy({
   const clients = new Map(plan.sources.map((s) => [s, sourceClient(s, fetchImpl, assertConnections)]));
   const inventories = new Map();
   const unavailable = new Set(plan.sources);
+  const discoveryRetryAfter = new Map();
+  const callRetryAfter = new Map();
+  const timeoutCooldownMs = resolveSourceCooldownMs();
   let inventoryRefresh;
   let tools = new Map();
   const names = [...new Set(plan.sources.flatMap((s) => s.names || [s.name]))];
@@ -118,11 +155,21 @@ export async function createCombinedReadProxy({
   async function refreshUnavailableTools() {
     if (inventoryRefresh) return inventoryRefresh;
     if (unavailable.size === 0) return;
-    inventoryRefresh = Promise.all([...unavailable].map(async (source) => {
+    const now = Date.now();
+    const candidates = [...unavailable].filter((source) => (discoveryRetryAfter.get(source) || 0) <= now);
+    if (candidates.length === 0) return;
+    inventoryRefresh = Promise.all(candidates.map(async (source) => {
       try {
         inventories.set(source, await clients.get(source).tools());
         unavailable.delete(source);
-      } catch { /* retry unavailable inventories on the next tools/list */ }
+        discoveryRetryAfter.delete(source);
+        callRetryAfter.delete(source);
+      } catch (error) {
+        if (error?.timedOut && timeoutCooldownMs > 0) {
+          discoveryRetryAfter.set(source, Date.now() + timeoutCooldownMs);
+        }
+        /* retry unavailable inventories on the next tools/list (after cooldown if timed out) */
+      }
     })).then(rebuildTools).finally(() => { inventoryRefresh = undefined; });
     return inventoryRefresh;
   }
@@ -153,7 +200,9 @@ export async function createCombinedReadProxy({
       if (selector === "all" && [input.uri, input.target_uri, ...(Array.isArray(input.uris) ? input.uris : [])]
         .some((uri) => typeof uri === "string" && /^viking:\/\/[^\s"]*\/sessions\//.test(uri))) selected = [primary];
       const results = await Promise.all(selected.map(async (source) => {
-        if (unavailable.has(source)) return { source: source.name, ok: false };
+        if (unavailable.has(source) || (callRetryAfter.get(source) || 0) > Date.now()) {
+          return { source: source.name, ok: false };
+        }
         const sourceInput = { ...input };
         if (!source.primary) {
           for (const key of ["session_id", "peer_id", "actor_peer_id", "account", "account_id", "user", "user_id"]) delete sourceInput[key];
@@ -164,8 +213,14 @@ export async function createCombinedReadProxy({
         }
         try {
           const result = await clients.get(source).call(name, sourceInput);
+          callRetryAfter.delete(source);
           return { source: source.name, ok: result?.isError !== true, result };
-        } catch { return { source: source.name, ok: false }; }
+        } catch (error) {
+          if (error?.timedOut && timeoutCooldownMs > 0) {
+            callRetryAfter.set(source, Date.now() + timeoutCooldownMs);
+          }
+          return { source: source.name, ok: false };
+        }
       }));
       return {
         isError: results.every((r) => !r.ok),

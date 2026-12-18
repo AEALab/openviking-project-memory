@@ -287,7 +287,9 @@ for (const slow of ["local", "team"]) {
     const h = await fixture(t, { primary: slow, startupStalled: [slow], timeoutMs: 60000 });
     const healthy = slow === "local" ? "team" : "local";
     assert.equal(h.startupCalls.find((call) => call.name === slow).signal.aborted, true);
+    const listStart = Date.now();
     const listed = (await h.rpc("tools/list")).result.tools;
+    assert.ok(Date.now() - listStart < 1000, "tools/list must not re-stall during discovery timeout cooldown");
     assert.ok(listed.some((tool) => tool.name === "read"));
     assert.ok(listed.every((tool) => !WRITES.includes(tool.name)));
     const result = await h.call("read", { uri: URI });
@@ -328,6 +330,16 @@ test("a timed-out source aborts without discarding the other library's results",
   assert.equal(result.isError, false);
   assert.deepEqual(result.structuredContent.sources.map((source) => [source.source, source.ok]), [["local", true], ["team", false]]);
   assert.equal(h.calls.find((call) => call.name === "team").signal.aborted, true);
+
+  // Subsequent read during cooldown skips the timed-out team source immediately
+  const before = h.calls.length;
+  const t0 = Date.now();
+  const second = await h.call("find", { query: "another preference" });
+  const elapsed = Date.now() - t0;
+  assert.equal(second.isError, false);
+  assert.deepEqual(second.structuredContent.sources.map((source) => [source.source, source.ok]), [["local", true], ["team", false]]);
+  assert.equal(h.calls.slice(before).some((call) => call.name === "team"), false);
+  assert.ok(elapsed < 300, `expected runtime cooldown skip to be instant, took ${elapsed}ms`);
 });
 
 test("changing read mode or a source requires restart before any source request", async (t) => {
