@@ -26,6 +26,17 @@ Modified/added runtime and test files:
 
 Package metadata and installation documentation are community-specific. Upstream notices are retained; see NOTICE.md.
 
+npm 0.4.2 / plugins 0.7.7-project.13 (2026-12-18):
+Unify smart auto-recall gating, digest purification, cross-turn URI dedup,
+30-day stale `recall-dedup/` pruning, and tighter combined-read timeouts
+(`3500` / `6000` ms) across Codex, Antigravity / T3 Code, and Claude Code via
+shared `codex-memory-plugin/scripts/shared/recall-guard.mjs`. Switch
+Antigravity and Claude Code `servers/mcp-proxy.mjs` launchers to in-process
+single-Node execution (halving idle MCP processes/memory), prevent empty Turn-1
+outages from prematurely locking `recalledOnce`, normalize `package.json` `bin`
+paths and `+x` permissions for zero-warning npm publishing, and document all
+recall env vars in `README.md`.
+
 npm 0.4.1 / antigravity-memory-plugin 0.7.7-project.12 (2026-12-17):
 Optimize Antigravity `PreInvocation` auto-recall latency and context hygiene:
 add `isLowSignalRecallPrompt` to skip short acknowledgements and generic

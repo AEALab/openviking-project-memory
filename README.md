@@ -1,6 +1,6 @@
 # OpenViking Project Memory
 
-这是基于 OpenViking Codex memory plugin 0.7.7 的社区扩展版，npm 包名为 `@haowux/openviking-project-memory`，当前源码的 npm 包版本为 `0.4.0`，内置 Codex（`0.7.7-project.9`）、Antigravity / T3 Code（`0.7.7-project.10`）与 Claude Code（`0.7.7-project.11`）三端适配插件。支持按工作目录选择单库或双库读取，写入仍按项目隔离，支持 Codex、Claude Code、Antigravity 与 T3 Code。本包不是官方发布版。
+这是基于 OpenViking Codex memory plugin 0.7.7 的社区扩展版，npm 包名为 `@haowux/openviking-project-memory`，当前源码的 npm 包版本为 `0.4.2`，内置 Codex、Antigravity / T3 Code 与 Claude Code 三端适配插件（统一为 `0.7.7-project.13`）。支持按工作目录选择单库或双库读取，写入仍按项目隔离，支持 Codex、Claude Code、Antigravity 与 T3 Code。本包不是官方发布版。
 
 包内提供完整插件源码、测试、安装目录描述和配置模板。没有任何使用者的真实 Key、个人路径、团队内网地址、会话记录或记忆数据。
 
