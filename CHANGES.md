@@ -26,6 +26,11 @@ Modified/added runtime and test files:
 
 Package metadata and installation documentation are community-specific. Upstream notices are retained; see NOTICE.md.
 
+npm 0.4.3 / plugins 0.7.7-project.13 (2026-12-18):
+Rewrite `README.md` for clearer GitHub and npm readability with a streamlined
+3-step quick start, unified Codex / Antigravity / Claude Code overview tables,
+recall tuning reference, and collapsible manual/source installation sections.
+
 npm 0.4.2 / plugins 0.7.7-project.13 (2026-12-18):
 Unify smart auto-recall gating, digest purification, cross-turn URI dedup,
 30-day stale `recall-dedup/` pruning, and tighter combined-read timeouts
