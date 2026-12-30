@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import test from "node:test";
-import { mergeCodexConfig } from "./codex-config.mjs";
+import { mergeCodexConfig, mergeProjectCodexConfig } from "./codex-config.mjs";
 
 const PLUGIN_ID = "openviking-memory@openviking-project";
 const ORIGINAL_PLUGIN_ID = "openviking-memory@openviking";
@@ -238,5 +238,52 @@ test("requires the package, Node and state home paths", () => {
         name: "TypeError", message: `${key} must be a non-empty string`,
       });
     }
+  }
+});
+
+test("mergeProjectCodexConfig writes only project toggles without machine-specific paths", () => {
+  const enabledResult = mergeProjectCodexConfig({}, { enabled: true });
+  assert.deepEqual(enabledResult, {
+    plugins: {
+      [PLUGIN_ID]: {
+        enabled: true,
+        mcp_servers: { "openviking-memory": { enabled: false } },
+      },
+    },
+    mcp_servers: {
+      "openviking-memory": { enabled: true },
+    },
+  });
+  assert.equal(Object.hasOwn(enabledResult, "features"), false);
+  assert.equal(Object.hasOwn(enabledResult, "sandbox_workspace_write"), false);
+  assert.equal(Object.hasOwn(enabledResult.mcp_servers["openviking-memory"], "command"), false);
+  assert.equal(Object.hasOwn(enabledResult.mcp_servers["openviking-memory"], "args"), false);
+  assert.equal(Object.hasOwn(enabledResult.mcp_servers["openviking-memory"], "startup_timeout_sec"), false);
+
+  const disabledResult = mergeProjectCodexConfig(enabledResult, { enabled: false });
+  assert.equal(disabledResult.plugins[PLUGIN_ID].enabled, false);
+  assert.equal(disabledResult.mcp_servers["openviking-memory"].enabled, false);
+  assert.equal(disabledResult.plugins[PLUGIN_ID].mcp_servers["openviking-memory"].enabled, false);
+
+  const cleared = mergeProjectCodexConfig(
+    { ...disabledResult, model: "project-model", mcp_servers: { ...disabledResult.mcp_servers, other: { command: "other" } } },
+    { enabled: undefined },
+  );
+  assert.equal(cleared.model, "project-model");
+  assert.deepEqual(cleared.mcp_servers.other, { command: "other" });
+  assert.equal(Object.hasOwn(cleared.plugins[PLUGIN_ID], "enabled"), false);
+  assert.equal(Object.hasOwn(cleared.mcp_servers["openviking-memory"], "enabled"), false);
+  assert.equal(cleared.plugins[PLUGIN_ID].mcp_servers["openviking-memory"].enabled, false);
+  assert.deepEqual(mergeProjectCodexConfig(cleared, { enabled: undefined }), cleared);
+});
+
+test("mergeProjectCodexConfig rejects invalid tables and non-boolean enabled values", () => {
+  assert.throws(() => mergeProjectCodexConfig({ plugins: "bad" }, { enabled: true }), {
+    name: "TypeError", message: "config.plugins must be a plain object (TOML table)",
+  });
+  for (const enabled of [null, "true", 1, {}]) {
+    assert.throws(() => mergeProjectCodexConfig({}, { enabled }), {
+      name: "TypeError", message: "enabled must be a boolean or undefined",
+    });
   }
 });

@@ -100,3 +100,37 @@ export function mergeCodexConfig(config, { packageRoot, nodePath, stateHome, pre
     },
   };
 }
+
+export function mergeProjectCodexConfig(config, { enabled } = {}) {
+  if (enabled !== undefined && typeof enabled !== "boolean") {
+    throw new TypeError("enabled must be a boolean or undefined");
+  }
+  const current = inspectConfig(config, "config");
+  const plugin = {
+    ...current.plugin,
+    mcp_servers: {
+      ...current.bundledServers,
+      [SERVER_ID]: { ...current.bundledServer, enabled: false },
+    },
+  };
+  const server = { ...current.server };
+  if (typeof enabled === "boolean") {
+    plugin.enabled = enabled;
+    server.enabled = enabled;
+  } else {
+    delete plugin.enabled;
+    delete server.enabled;
+  }
+  const plugins = {
+    ...current.plugins,
+    [PLUGIN_ID]: plugin,
+  };
+  if (Object.hasOwn(current.plugins, ORIGINAL_PLUGIN_ID)) {
+    plugins[ORIGINAL_PLUGIN_ID] = { ...current.originalPlugin, enabled: false };
+  }
+  return {
+    ...config,
+    plugins,
+    mcp_servers: { ...current.servers, [SERVER_ID]: server },
+  };
+}

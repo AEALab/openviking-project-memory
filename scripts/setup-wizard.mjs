@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline/promises";
 import { Writable } from "node:stream";
 import { parse, stringify } from "smol-toml";
-import { mergeCodexConfig } from "./codex-config.mjs";
+import { mergeCodexConfig, mergeProjectCodexConfig } from "./codex-config.mjs";
 import { canonicalDirectory, normalizeConnectionUrl, resolveReadMode, resolveReadRouting, sourceConfig } from "../codex-memory-plugin/scripts/read-routing.mjs";
 import { resolveSharedConnection } from "../codex-memory-plugin/scripts/project-config.mjs";
 import { updateRouting } from "../codex-memory-plugin/scripts/ov-memory.mjs";
@@ -126,7 +126,8 @@ export async function runSetupWizard({
   const globalPath = join(state, "ovcli.conf");
   const routingPath = join(state, "read-routing.json");
   const registryPath = join(state, "project-configs.json");
-  const codexPath = join(resolve(env.CODEX_HOME || join(home, ".codex")), "config.toml");
+  const codexHome = env.CODEX_HOME ? canonicalDirectory(env.CODEX_HOME) : join(home, ".codex");
+  const codexPath = join(codexHome, "config.toml");
   const files = new Map();
   const privateDirectories = new Set([state]);
   const snapshot = (path) => {
@@ -193,6 +194,10 @@ export async function runSetupWizard({
     const result = spawnSync("git", ["-C", project, ...args], { encoding: "utf8", timeout: 10000 });
     if (result.error || ![0, 1].includes(result.status)) throw new Error("无法检查项目 Git 忽略规则。");
     return result;
+  };
+  const isGitWorktree = (project) => {
+    const result = spawnSync("git", ["-C", project, "rev-parse", "--is-inside-work-tree"], { encoding: "utf8", timeout: 10000 });
+    return !result.error && result.status === 0 && result.stdout.trim() === "true";
   };
   const ignoreCredentials = (project) => {
     const tracked = git(project, ["ls-files", "--", ".openviking"]);
@@ -330,18 +335,17 @@ export async function runSetupWizard({
         continue;
       }
       const path = join(project, ".codex", "config.toml");
+      const existingCodexFile = snapshot(path);
       const config = toml(path);
       if (connectionOverride(config.mcp_servers?.[SERVER]?.env)) throw new Error("项目 MCP 有连接/身份环境变量覆盖；请先移除覆盖再设置该项目。");
-      const merged = mergeCodexConfig(config, { packageRoot, nodePath: process.execPath, stateHome: state });
       const enabled = selected !== "5" && (selected !== "3" || all);
       if (selected === "3") {
-        delete merged.plugins[PLUGIN].enabled;
-        delete merged.mcp_servers[SERVER].enabled;
+        if (existingCodexFile.after !== null) {
+          put(path, mergeProjectCodexConfig(config, { enabled: undefined }), stringify);
+        }
       } else {
-        merged.plugins[PLUGIN].enabled = enabled;
-        merged.mcp_servers[SERVER].enabled = enabled;
+        put(path, mergeProjectCodexConfig(config, { enabled }), stringify);
       }
-      put(path, merged, stringify);
       if (selected === "5") {
         projectPlans.set(project, { enabled: false, text: "关闭记忆；保留已保存连接" });
         continue;
@@ -361,7 +365,12 @@ export async function runSetupWizard({
       } else {
         // Shared sources live in user state; remove an explicitly replaced legacy project credential.
         if (snapshot(projectPath).before !== null) {
-          ignoreCredentials(project);
+          if (isGitWorktree(project)) {
+            const tracked = git(project, ["ls-files", "--", ".openviking"]);
+            if (tracked.status !== 0 || tracked.stdout.trim()) {
+              throw new Error("项目 .openviking 已有被 Git 跟踪的文件；请先移除跟踪再配置凭据。");
+            }
+          }
           privateDirectories.add(dirname(projectPath));
         }
         snapshot(projectPath).after = null;
@@ -454,7 +463,7 @@ export async function runSetupWizard({
     const written = commit(files, [join(state, ".setup.lock"), routingPath + ".lock", join(dirname(codexPath), ".openviking-project-memory-install.lock")], privateDirectories, join(state, "setup-backups"), () => {
       for (const project of projects) {
         const file = files.get(join(project, ".openviking", "ovcli.conf"));
-        if (file?.write && (file.before !== null || file.after !== null)
+        if (file?.write && file.after !== null
           && [".openviking/ovcli.conf", ".openviking/ovcli.conf.backup-probe"].some((path) => git(project, ["check-ignore", "-q", path]).status !== 0)) throw new Error("项目凭据忽略检查失败。");
       }
     });

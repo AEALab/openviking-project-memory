@@ -374,3 +374,56 @@ test("project-only editing never reapproves a changed shared service address", a
   assert.equal(readFileSync(routingPath, "utf8"), before);
   assert.equal(f.output().includes("changed-secret"), false);
 });
+
+test("project .codex/config.toml omits machine-specific paths and option 3 skips creating unnecessary file", async (t) => {
+  const f = fixture(t);
+  const inheritedProject = join(f.home, "inherited-project");
+  mkdirSync(inheritedProject);
+  await f.run([...dual(), f.project, "2", "1", inheritedProject, "3", "", "y"]);
+
+  const projectConfig = f.toml(join(f.project, ".codex/config.toml"));
+  assert.equal(projectConfig.plugins[PLUGIN].enabled, true);
+  assert.equal(projectConfig.plugins[PLUGIN].mcp_servers["openviking-memory"].enabled, false);
+  assert.equal(projectConfig.mcp_servers["openviking-memory"].enabled, true);
+  assert.equal(Object.hasOwn(projectConfig.mcp_servers["openviking-memory"], "command"), false);
+  assert.equal(Object.hasOwn(projectConfig.mcp_servers["openviking-memory"], "args"), false);
+  assert.equal(Object.hasOwn(projectConfig.mcp_servers["openviking-memory"], "startup_timeout_sec"), false);
+  assert.equal(Object.hasOwn(projectConfig, "features"), false);
+  assert.equal(Object.hasOwn(projectConfig, "sandbox_workspace_write"), false);
+
+  assert.equal(existsSync(join(inheritedProject, ".codex/config.toml")), false);
+});
+
+test("removing a legacy project credential succeeds on a non-Git project without calling git ignore", async (t) => {
+  const f = fixture(t);
+  const legacyPath = join(f.project, ".openviking/ovcli.conf");
+  f.write(legacyPath, { url: "https://legacy.example", api_key: "legacy-secret" });
+  f.write(join(f.state, "project-configs.json"), { [legacyPath]: "https://legacy.example" });
+  const result = await f.run([...single(), f.project, "2", "", "y"]);
+  assert.equal(result.written, true);
+  assert.equal(existsSync(legacyPath), false);
+  assert.deepEqual(f.json(join(f.state, "project-configs.json")), {});
+  assert.equal(f.json(result.backups[legacyPath]).api_key, "legacy-secret");
+  assert.equal(plan(f, f.project).sources[0].config.apiKey, "memory-secret");
+});
+
+test("symlinked CODEX_HOME parent directory is canonicalized instead of failing safeParent", async (t) => {
+  const f = fixture(t);
+  const realParent = join(f.home, "real-codex-parent");
+  const symlinkParent = join(f.home, "linked-codex-parent");
+  mkdirSync(realParent);
+  symlinkSync(realParent, symlinkParent, "dir");
+  const codexHome = join(symlinkParent, "codex-home");
+  const answers = [...single("1"), "", "y"];
+  let index = 0;
+  const result = await runSetupWizard({
+    home: f.home,
+    env: { CODEX_HOME: codexHome },
+    output: { write() {} },
+    question: async () => answers[index++],
+  });
+  assert.equal(result.written, true);
+  const saved = f.toml(join(realParent, "codex-home", "config.toml"));
+  assert.equal(saved.plugins[PLUGIN].enabled, true);
+  assert.equal(saved.mcp_servers["openviking-memory"].enabled, true);
+});
