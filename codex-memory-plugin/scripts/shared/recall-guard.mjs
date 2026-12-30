@@ -2,12 +2,13 @@
 // cross-turn URI deduplication, and 30-day stale state pruning across Codex,
 // Antigravity, and Claude Code harnesses.
 
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
   readdirSync,
   readFileSync,
+  renameSync,
   statSync,
   unlinkSync,
   writeFileSync,
@@ -15,7 +16,9 @@ import {
 import { dirname, join } from "node:path";
 
 const DEFAULT_PRUNE_AGE_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+const DEFAULT_PRUNE_INTERVAL_MS = 24 * 60 * 60 * 1000; // 24 hours
 const MAX_SEEN_URIS = 120;
+const DELEGATED_TASK_WAKEUP_RE = /^Delegated task\s+\S+[\s\S]*\[(completed|failed|cancelled)\]/i;
 
 const STRONG_RECALL_SIGNAL_RE = new RegExp(
   [
@@ -54,6 +57,7 @@ const EXPLICIT_RECALL_INTENT_RE = new RegExp(
 export function isLowSignalRecallPrompt(rawPrompt) {
   const prompt = String(rawPrompt || "").trim();
   if (!prompt) return true;
+  if (DELEGATED_TASK_WAKEUP_RE.test(prompt)) return true;
   if (STRONG_RECALL_SIGNAL_RE.test(prompt)) return false;
 
   const compact = prompt
@@ -106,6 +110,15 @@ function extractBulletUri(line) {
   return any ? any[1] : "";
 }
 
+function isUriOnlyBullet(line, uri) {
+  if (!uri) return false;
+  const withoutPrefix = String(line || "").replace(/^\s*[-*]\s+\[[^\]]*\]\s*/, "").trim();
+  const withoutTrailingUri = withoutPrefix.replace(/\s*\(viking:\/\/[^)\s]+\)\s*$/i, "").trim();
+  if (!withoutTrailingUri) return true;
+  return withoutTrailingUri.toLowerCase() === uri.toLowerCase()
+    || /^viking:\/\/\S+$/i.test(withoutTrailingUri);
+}
+
 function purifyDigestBlock(blockText, { sourceName, seenUris, maxBulletsPerSource }) {
   const lines = String(blockText || "").split("\n");
   const hasBulletLines = lines.some((line) => /^\s*[-*]\s+\[/.test(line));
@@ -125,7 +138,7 @@ function purifyDigestBlock(blockText, { sourceName, seenUris, maxBulletsPerSourc
       continue;
     }
     const uri = extractBulletUri(line);
-    if (uri && isBoilerplateMemoryUri(uri)) continue;
+    if (uri && (isBoilerplateMemoryUri(uri) || isUriOnlyBullet(line, uri))) continue;
     const dedupKey = uri ? `${sourceName}:${uri}` : "";
     if (dedupKey && seenUris.has(dedupKey)) continue;
     if (keptBullets >= maxBulletsPerSource) continue;
@@ -271,6 +284,33 @@ export function pruneStaleRecallStates(stateDir, { maxAgeMs = DEFAULT_PRUNE_AGE_
   return removed;
 }
 
+function writeFileAtomic(filePath, content) {
+  const tmp = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(tmp, content, { mode: 0o600 });
+    renameSync(tmp, filePath);
+  } catch (error) {
+    try { unlinkSync(tmp); } catch { /* ignore */ }
+    throw error;
+  }
+}
+
+function maybePruneScheduled(stateDir, { maxAgeMs, now, excludeFile, intervalMs = DEFAULT_PRUNE_INTERVAL_MS }) {
+  const dir = getRecallDedupDir(stateDir);
+  if (!dir) return;
+  const stampPath = join(dir, ".last-prune");
+  try {
+    if (existsSync(stampPath)) {
+      const last = Number(readFileSync(stampPath, "utf8").trim());
+      if (Number.isFinite(last) && now - last < intervalMs) return;
+    }
+  } catch { /* proceed with prune */ }
+  pruneStaleRecallStates(stateDir, { maxAgeMs, now, excludeFile });
+  try {
+    writeFileAtomic(stampPath, `${now}\n`);
+  } catch { /* best-effort stamp update */ }
+}
+
 export function saveRecallSessionState(stateDir, sessionId, state, { pruneOlderThanMs = DEFAULT_PRUNE_AGE_MS, now = Date.now() } = {}) {
   if (!stateDir || !sessionId || !state) return;
   try {
@@ -278,7 +318,7 @@ export function saveRecallSessionState(stateDir, sessionId, state, { pruneOlderT
     if (!filePath) return;
     mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
     const dedupedUris = [...new Set(Array.isArray(state.seenUris) ? state.seenUris : [])].slice(-MAX_SEEN_URIS);
-    writeFileSync(
+    writeFileAtomic(
       filePath,
       JSON.stringify({
         lastPromptHash: String(state.lastPromptHash || ""),
@@ -286,10 +326,9 @@ export function saveRecallSessionState(stateDir, sessionId, state, { pruneOlderT
         seenUris: dedupedUris,
         updatedAt: now,
       }) + "\n",
-      { mode: 0o600 },
     );
     if (pruneOlderThanMs > 0) {
-      pruneStaleRecallStates(stateDir, { maxAgeMs: pruneOlderThanMs, now, excludeFile: filePath });
+      maybePruneScheduled(stateDir, { maxAgeMs: pruneOlderThanMs, now, excludeFile: filePath });
     }
   } catch {
     // Best-effort state persistence must never break recall.

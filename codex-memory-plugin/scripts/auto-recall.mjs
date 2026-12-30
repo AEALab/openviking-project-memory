@@ -74,8 +74,12 @@ function output(obj, exitAfter = true) {
   process.stdout.write(line);
 }
 
-function wrapRecallContext(additionalContext) {
-  const body = sanitizeInjectedText(additionalContext).trim();
+const effectiveRecallDeadlineMs = (!cfg.recallCompress && !process.env.OPENVIKING_RECALL_TIMEOUT_MS)
+  ? Math.min(cfg.recallTimeoutMs, 15000)
+  : cfg.recallTimeoutMs;
+
+function wrapRecallContext(additionalContext, { preserveReadSources = false } = {}) {
+  const body = sanitizeInjectedText(additionalContext, { preserveReadSources }).trim();
   if (!body) return "";
   return [
     '<openviking-context source="auto-recall" format="digest">',
@@ -84,12 +88,12 @@ function wrapRecallContext(additionalContext) {
   ].join("\n");
 }
 
-function emit(additionalContext, guardState = null) {
+function emit(additionalContext, guardState = null, { preserveReadSources = false } = {}) {
   if (!additionalContext) {
     output({});
     return;
   }
-  let wrappedContext = wrapRecallContext(additionalContext);
+  let wrappedContext = wrapRecallContext(additionalContext, { preserveReadSources });
   if (!wrappedContext) {
     output({});
     return;
@@ -123,28 +127,36 @@ function emit(additionalContext, guardState = null) {
 }
 
 recallDeadline = setTimeout(() => {
-  logError("recall_timeout", `timed out after ${cfg.recallTimeoutMs}ms`);
+  logError("recall_timeout", `timed out after ${effectiveRecallDeadlineMs}ms`);
   try {
     activeCompressor?.kill("SIGKILL");
   } catch { /* best effort */ }
   output({}, true);
-}, cfg.recallTimeoutMs);
+}, effectiveRecallDeadlineMs);
 recallDeadline.unref?.();
 
 async function fetchJSON(path, init = {}, options = {}, source = null) {
   if (source) {
     const remainingMs = source.deadline - Date.now();
-    if (remainingMs <= 0) return { ok: false, status: 0, timedOut: true };
-    return requestReadJSON(source, path, init, {
+    if (remainingMs <= 0) return { ok: false, status: 0, timedOut: true, budgetExhausted: true };
+    const requestedTimeoutMs = Math.max(200, Number(options.timeoutMs) || source.config.timeoutMs);
+    const starvedByBudget = remainingMs < 200;
+    const res = await requestReadJSON(source, path, init, {
       ...options,
-      timeoutMs: Math.min(Number(options.timeoutMs) || source.config.timeoutMs, remainingMs),
+      timeoutMs: Math.max(1, Math.min(requestedTimeoutMs, remainingMs)),
       actorPeerId: options.actorPeerId ?? resolveEffectivePeerId({ cfg: source.config, cwd: process.cwd() }).peerId,
     });
+    if (res.timedOut && starvedByBudget) res.budgetExhausted = true;
+    return res;
   }
+  const requestedTimeoutMs = Math.max(200, Number(options.timeoutMs) || cfg.timeoutMs);
+  const remainingMs = Number.isFinite(options.deadline) ? options.deadline - Date.now() : Infinity;
+  if (remainingMs <= 0) return { ok: false, status: 0, timedOut: true, budgetExhausted: true };
+  const starvedByBudget = remainingMs < 200;
   const controller = new AbortController();
   const timer = setTimeout(
     () => controller.abort(),
-    Math.max(200, Number(options.timeoutMs) || cfg.timeoutMs),
+    Math.max(1, Math.min(requestedTimeoutMs, remainingMs)),
   );
   try {
     const headers = { "Content-Type": "application/json" };
@@ -164,7 +176,13 @@ async function fetchJSON(path, init = {}, options = {}, source = null) {
     }
     return { ok: true, result: body.result ?? body };
   } catch {
-    return { ok: false, status: 0, timedOut: Boolean(controller.signal.aborted) };
+    const timedOut = Boolean(controller.signal.aborted);
+    return {
+      ok: false,
+      status: 0,
+      timedOut,
+      ...(timedOut && starvedByBudget ? { budgetExhausted: true } : {}),
+    };
   } finally {
     clearTimeout(timer);
   }
@@ -372,18 +390,71 @@ function assembledToRecallResult(rendered, entries) {
   return { context, items };
 }
 
-async function recallViaServerAssembly(query, ovSessionId = "", source = null, { onTimeout } = {}) {
+function parseEnvExcludeUris(env = process.env) {
+  const raw = String(env.OPENVIKING_RECALL_EXCLUDE_URIS || "").trim();
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((u) => typeof u === "string" && u.trim()) : [];
+  } catch {
+    return [];
+  }
+}
+
+function resolveExcludeUrisForSource(seenUris, sourceName = "") {
+  const out = [];
+  const seen = new Set();
+  for (const entry of seenUris || []) {
+    const value = String(entry || "").trim();
+    if (!value) continue;
+    let uri = "";
+    if (value.startsWith("viking://")) {
+      uri = value;
+    } else {
+      const idx = value.indexOf(":viking://");
+      if (idx > 0) {
+        const prefix = value.slice(0, idx);
+        if (!sourceName || prefix === sourceName || prefix === "default") {
+          uri = value.slice(idx + 1);
+        }
+      }
+    }
+    if (uri && !seen.has(uri)) {
+      seen.add(uri);
+      out.push(uri);
+    }
+  }
+  return out;
+}
+
+async function recallViaServerAssembly(
+  query,
+  ovSessionId = "",
+  source = null,
+  { onTimeout, remainingMs, deadline, excludeUris = [] } = {},
+) {
+  const budgetRemainingMs = Number.isFinite(remainingMs)
+    ? remainingMs
+    : (Number.isFinite(deadline) ? deadline - Date.now() : Infinity);
+  if (budgetRemainingMs <= 0) {
+    return { context: "", items: [], timedOut: true };
+  }
+
   const config = source?.config || cfg;
   const peerId = source
     ? resolveEffectivePeerId({ cfg: config, cwd: process.cwd() }).peerId
     : effectivePeer.peerId;
   let timedOut = false;
-  const baseRequest = source ? (path, init, options) => fetchJSON(path, init, options, source) : fetchJSON;
+  const baseRequest = source
+    ? (path, init, options) => fetchJSON(path, init, options, source)
+    : (path, init, options) => fetchJSON(path, init, { ...options, deadline });
   const request = async (path, init, options) => {
     const res = await baseRequest(path, init, options);
     if (res?.timedOut) {
       timedOut = true;
-      onTimeout?.();
+      if (!res.budgetExhausted) {
+        onTimeout?.();
+      }
     }
     return res;
   };
@@ -397,6 +468,10 @@ async function recallViaServerAssembly(query, ovSessionId = "", source = null, {
     // input-character ceiling.
     recallRewrite: "off",
   };
+  if (Number.isFinite(budgetRemainingMs) && budgetRemainingMs < 7000) {
+    assembleCfg.recallQueryExpansion = "off";
+    assembleCfg.recallQueryExpansionConfigured = true;
+  }
   const legacyCachePath = source ? join(
     process.env.OPENVIKING_STATE_DIR || getStateDir(cfg),
     `context-face-${createHash("sha256").update(readIdentity(config)).digest("hex").slice(0, 16)}.json`,
@@ -405,6 +480,7 @@ async function recallViaServerAssembly(query, ovSessionId = "", source = null, {
   const assembled = await fetchAssembledContext(request, assembleCfg, query, {
     actorPeerId: peerId,
     sessionId: ovSessionId,
+    excludeUris,
     legacyCachePath,
     log,
   });
@@ -438,10 +514,14 @@ function truncateText(text, maxChars) {
   return `${value.slice(0, Math.max(0, maxChars - 20)).trimEnd()}\n[truncated]`;
 }
 
-function sanitizeInjectedText(text) {
-  return String(text || "")
+function sanitizeInjectedText(text, { preserveReadSources = false } = {}) {
+  let value = String(text || "")
     .replace(/<\/?relevant-memor(?:y|ies)\b[^>]*>/gi, "legacy memory wrapper")
     .replace(/<\/?openviking-context\b[^>]*>/gi, "openviking context marker");
+  if (!preserveReadSources) {
+    value = value.replace(/<\/?openviking-read-source\b[^>]*>/gi, "openviking read source marker");
+  }
+  return value;
 }
 
 function isNoRelevantMemory(text) {
@@ -463,11 +543,24 @@ function appendMcpRetrievalHint(text) {
   return `${value}\n\nMore detail: use the OpenViking MCP read/search tools with the cited viking:// URI if needed.`;
 }
 
+function isUriOnlyStub(item) {
+  const uri = String(item?.uri || "").trim();
+  const text = String(item?.text || "").trim();
+  if (!text) return true;
+  if (uri && text === uri) return true;
+  const detail = String(item?.detail || "").trim().toLowerCase();
+  if (detail === "uri" && (!text || text === uri || /^viking:\/\/\S+$/i.test(text))) return true;
+  return false;
+}
+
 function fallbackDigest(items) {
-  const lines = items.slice(0, cfg.recallCompressMaxBullets).map((item) => {
-    const text = sanitizeInjectedText(truncateText(item.text, 260)).replace(/\s+/g, " ");
-    return `- [${item.category || "memory"}] ${text} (${item.uri})`;
-  });
+  const lines = (items || [])
+    .filter((item) => !isUriOnlyStub(item))
+    .slice(0, cfg.recallCompressMaxBullets)
+    .map((item) => {
+      const text = sanitizeInjectedText(truncateText(item.text, 260)).replace(/\s+/g, " ");
+      return `- [${item.category || "memory"}] ${text} (${item.uri})`;
+    });
   return lines.length > 0 ? appendMcpRetrievalHint(`OpenViking memory digest:\n${lines.join("\n")}`) : "";
 }
 
@@ -651,15 +744,15 @@ async function readRankedMemories(userPrompt, recallSessionId, source = null) {
   }));
 }
 
-async function combinedRecall(userPrompt, recallSessionId, sources, stateDir) {
+async function combinedRecall(userPrompt, recallSessionId, sources, stateDir, seenUris = []) {
   const effectiveBudgetMs = process.env.OPENVIKING_RECALL_TIMEOUT_MS
     ? cfg.recallTimeoutMs
-    : Math.min(cfg.recallTimeoutMs, 6000);
+    : Math.min(cfg.recallTimeoutMs, 12000);
   const effectiveSourceTimeoutMs = process.env.OPENVIKING_TIMEOUT_MS
     ? cfg.timeoutMs
-    : Math.min(cfg.timeoutMs, 3500);
+    : Math.min(cfg.timeoutMs, 8000);
   const healthTimeoutMs = resolveHealthTimeoutMs(effectiveSourceTimeoutMs);
-  const deadline = Date.now() + Math.floor(effectiveBudgetMs * 0.8);
+  const deadline = Date.now() + Math.max(1000, effectiveBudgetMs - 500);
   const results = await Promise.all(sources.map(async (configuredSource) => {
     if (isSourceCoolingDown(configuredSource.config.baseUrl, { scope: "search", stateDir })) {
       log("read_source_cooldown_skip", { source: configuredSource.name });
@@ -676,14 +769,19 @@ async function combinedRecall(userPrompt, recallSessionId, sources, stateDir) {
     try {
       const health = await fetchJSON("/health", {}, { timeoutMs: healthTimeoutMs }, source);
       if (!health.ok) {
-        if (health.timedOut) {
+        if (health.timedOut && !health.budgetExhausted) {
           markSourceCooldown(configuredSource.config.baseUrl, { scope: "health", stateDir });
         }
         return null;
       }
       clearSourceCooldown(configuredSource.config.baseUrl, { scope: "health", stateDir });
       const sessionId = source.primary ? recallSessionId : null;
+      const remainingMs = deadline - Date.now();
+      const excludeUris = resolveExcludeUrisForSource(seenUris, configuredSource.name);
       const endpoint = await recallViaServerAssembly(userPrompt, sessionId || "", source, {
+        remainingMs,
+        deadline,
+        excludeUris,
         onTimeout: () => markSourceCooldown(configuredSource.config.baseUrl, { scope: "search", stateDir }),
       });
       if (endpoint?.timedOut) return null;
@@ -778,8 +876,17 @@ async function main() {
     };
   }
 
+  const allSeenUris = [
+    ...(guardState?.sessionState?.seenUris || []),
+    ...parseEnvExcludeUris(process.env),
+  ];
+
   if (routing.mode === "combined") {
-    emit(await combinedRecall(userPrompt, recallSessionId, routing.sources, stateDir), guardState);
+    emit(
+      await combinedRecall(userPrompt, recallSessionId, routing.sources, stateDir, allSeenUris),
+      guardState,
+      { preserveReadSources: true },
+    );
     return;
   }
 
@@ -789,9 +896,14 @@ async function main() {
     return;
   }
 
-  const health = await fetchJSON("/health", {}, { timeoutMs: resolveHealthTimeoutMs(cfg.timeoutMs) });
+  const singleDeadline = Date.now() + Math.max(1000, effectiveRecallDeadlineMs - 500);
+  const health = await fetchJSON(
+    "/health",
+    {},
+    { timeoutMs: resolveHealthTimeoutMs(cfg.timeoutMs), deadline: singleDeadline },
+  );
   if (!health.ok) {
-    if (health.timedOut) {
+    if (health.timedOut && !health.budgetExhausted) {
       markSourceCooldown(cfg.baseUrl, { scope: "health", stateDir });
     }
     logError("health_check", "server unreachable or unhealthy");
@@ -801,6 +913,9 @@ async function main() {
   clearSourceCooldown(cfg.baseUrl, { scope: "health", stateDir });
 
   const endpointRecall = await recallViaServerAssembly(userPrompt, recallSessionId || "", null, {
+    remainingMs: singleDeadline - Date.now(),
+    deadline: singleDeadline,
+    excludeUris: resolveExcludeUrisForSource(allSeenUris, ""),
     onTimeout: () => markSourceCooldown(cfg.baseUrl, { scope: "search", stateDir }),
   });
   if (endpointRecall?.timedOut) {

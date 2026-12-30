@@ -397,12 +397,12 @@ test("startup defers to idle TTL when a cursor-only session is still active", as
 });
 
 for (const blocked of ["recent", "idle", "expired-cursor", "current"]) {
-  test(`startup preserves an abandoned ${blocked} lock and still commits another idle session`, async () => {
-    const stateDir = await mkdtemp(join(tmpdir(), "ov-codex-abandoned-lock-"));
+  test(`startup preserves a live ${blocked} lock and still commits another idle session`, async () => {
+    const stateDir = await mkdtemp(join(tmpdir(), "ov-codex-live-lock-"));
     const requests = [];
     const blockedId = blocked === "current" ? "new-session" : "a-blocked";
     const lockPath = join(stateDir, blockedId + ".lock");
-    const lock = JSON.stringify({ pid: 2147483647 });
+    const lock = JSON.stringify({ pid: process.pid });
     const debugLogPath = join(stateDir, "debug.log");
     try {
       const now = Date.now();
@@ -425,8 +425,13 @@ for (const blocked of ["recent", "idle", "expired-cursor", "current"]) {
       }));
       await withMockOpenViking(profileHandler(requests), async (baseUrl) => {
         const { output } = await runSessionStart(
-          { session_id: "new-session", source: "startup", cwd: "/tmp/codex-abandoned-lock" },
-          { ...baseEnv(baseUrl, stateDir), OPENVIKING_DEBUG: "1", OPENVIKING_DEBUG_LOG: debugLogPath },
+          { session_id: "new-session", source: "startup", cwd: "/tmp/codex-live-lock" },
+          {
+            ...baseEnv(baseUrl, stateDir),
+            OPENVIKING_CAPTURE_TIMEOUT_MS: "250",
+            OPENVIKING_DEBUG: "1",
+            OPENVIKING_DEBUG_LOG: debugLogPath,
+          },
         );
         assert.match(output.hookSpecificOutput.additionalContext, /Works on OpenViking integrations/);
         assert.match(output.systemMessage, /cx-z-healthy is committed/);
@@ -448,3 +453,151 @@ for (const blocked of ["recent", "idle", "expired-cursor", "current"]) {
     }
   });
 }
+
+test("startup reclaims an abandoned dead-PID lock and commits the orphaned idle session", async () => {
+  const stateDir = await mkdtemp(join(tmpdir(), "ov-codex-dead-lock-"));
+  const requests = [];
+  const lockPath = join(stateDir, "dead-owner.lock");
+  try {
+    const now = Date.now();
+    await writeFile(join(stateDir, "dead-owner.json"), JSON.stringify({
+      codexSessionId: "dead-owner",
+      ovSessionId: "cx-dead-owner",
+      capturedTurnCount: 3,
+      createdAt: now - 3600_000,
+      lastUpdatedAt: now - 3600_000,
+    }));
+    await writeFile(lockPath, JSON.stringify({ pid: 2147483647 }));
+    await withMockOpenViking(profileHandler(requests), async (baseUrl) => {
+      const { output } = await runSessionStart(
+        { session_id: "new-session", source: "startup", cwd: "/tmp/codex-dead-lock" },
+        baseEnv(baseUrl, stateDir),
+      );
+      assert.match(output.systemMessage, /cx-dead-owner is committed/);
+    });
+    const updated = JSON.parse(await readFile(join(stateDir, "dead-owner.json"), "utf8"));
+    assert.equal(updated.ovSessionId, null);
+    await assert.rejects(readFile(lockPath), { code: "ENOENT" });
+  } finally {
+    await rm(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("OPENVIKING_SESSION_START_SKIP_HEURISTIC_COMMIT skips 1-active heuristic but still commits idle sessions", async () => {
+  const stateDir = await mkdtemp(join(tmpdir(), "ov-codex-skip-heuristic-"));
+  const requests = [];
+  try {
+    const now = Date.now();
+    await Promise.all([
+      writeFile(join(stateDir, "parent-active.json"), JSON.stringify({
+        codexSessionId: "parent-active",
+        ovSessionId: "cx-parent-active",
+        capturedTurnCount: 4,
+        createdAt: now - 20_000,
+        lastUpdatedAt: now - 5_000,
+      })),
+      writeFile(join(stateDir, "old-orphan.json"), JSON.stringify({
+        codexSessionId: "old-orphan",
+        ovSessionId: "cx-old-orphan",
+        capturedTurnCount: 2,
+        createdAt: now - 3_600_000,
+        lastUpdatedAt: now - 3_600_000,
+      })),
+    ]);
+    await withMockOpenViking(profileHandler(requests), async (baseUrl) => {
+      const { output } = await runSessionStart(
+        { session_id: "subagent-session", source: "startup", cwd: "/tmp/codex-skip-heuristic" },
+        {
+          ...baseEnv(baseUrl, stateDir),
+          OPENVIKING_SESSION_START_SKIP_HEURISTIC_COMMIT: "1",
+        },
+      );
+      assert.match(output.hookSpecificOutput.additionalContext, /Works on OpenViking integrations/);
+      assert.match(output.systemMessage, /cx-old-orphan is committed/);
+    });
+    const committedPaths = requests.filter((r) => r.path.endsWith("/commit")).map((r) => r.path);
+    assert.deepEqual(committedPaths, ["/api/v1/sessions/cx-old-orphan/commit"]);
+    const active = JSON.parse(await readFile(join(stateDir, "parent-active.json"), "utf8"));
+    assert.equal(active.ovSessionId, "cx-parent-active");
+  } finally {
+    await rm(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("single-library profile reads respect OPENVIKING_PROFILE_TIMEOUT_MS and mark health cooldown on timeout", async () => {
+  const stateDir = await mkdtemp(join(tmpdir(), "ov-codex-profile-timeout-"));
+  const requests = [];
+  try {
+    await withMockOpenViking(async (req, res) => {
+      const url = new URL(req.url, "http://127.0.0.1");
+      requests.push(url.pathname);
+      if (url.pathname === "/health") {
+        writeJson(res, { status: "ok", result: { healthy: true } });
+        return;
+      }
+      // Hang profile endpoints to exercise profileTimeoutMs instead of captureTimeoutMs
+      if (url.pathname === "/api/v1/system/status" || url.pathname === "/api/v1/fs/ls" || url.pathname === "/api/v1/content/read") {
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    }, async (baseUrl) => {
+      const env = {
+        ...baseEnv(baseUrl, stateDir),
+        OPENVIKING_PROFILE_TIMEOUT_MS: "1000",
+        OPENVIKING_CAPTURE_TIMEOUT_MS: "15000",
+        OPENVIKING_SOURCE_COOLDOWN_MS: "60000",
+      };
+      const t0 = Date.now();
+      const { output } = await runSessionStart(
+        { session_id: "slow-profile-1", source: "startup", cwd: "/tmp/codex-profile-timeout" },
+        env,
+      );
+      const elapsed = Date.now() - t0;
+      assert.deepEqual(output, {});
+      assert.ok(elapsed < 4000, `expected profile timeout ~1s instead of 15s captureTimeoutMs, took ${elapsed}ms`);
+
+      // Next startup skips health immediately due to cooldown set by timed-out profile read
+      const countAfterFirst = requests.length;
+      const second = await runSessionStart(
+        { session_id: "slow-profile-2", source: "startup", cwd: "/tmp/codex-profile-timeout" },
+        env,
+      );
+      assert.deepEqual(second.output, {});
+      assert.equal(requests.length, countAfterFirst);
+    });
+  } finally {
+    await rm(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("SessionStart stops idle-TTL commit sweep when deadline budget < 3s and preserves profileContext", async () => {
+  const stateDir = await mkdtemp(join(tmpdir(), "ov-codex-deadline-stop-"));
+  const requests = [];
+  try {
+    const now = Date.now();
+    await writeFile(join(stateDir, "idle-one.json"), JSON.stringify({
+      codexSessionId: "idle-one",
+      ovSessionId: "cx-idle-one",
+      capturedTurnCount: 2,
+      createdAt: now - 3_600_000,
+      lastUpdatedAt: now - 3_600_000,
+    }));
+    await withMockOpenViking(profileHandler(requests), async (baseUrl) => {
+      const { output } = await runSessionStart(
+        { session_id: "tight-deadline", source: "startup", cwd: "/tmp/codex-deadline-stop" },
+        {
+          ...baseEnv(baseUrl, stateDir),
+          OPENVIKING_SESSION_START_DEADLINE_MS: "2500",
+        },
+      );
+      assert.match(output.hookSpecificOutput.additionalContext, /Works on OpenViking integrations/);
+      assert.equal(output.systemMessage, undefined);
+    });
+    assert.equal(requests.some((r) => r.path.endsWith("/commit")), false);
+    const preserved = JSON.parse(await readFile(join(stateDir, "idle-one.json"), "utf8"));
+    assert.equal(preserved.ovSessionId, "cx-idle-one");
+  } finally {
+    await rm(stateDir, { recursive: true, force: true });
+  }
+});

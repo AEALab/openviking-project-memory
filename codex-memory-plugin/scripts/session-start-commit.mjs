@@ -80,6 +80,15 @@ const COMMITTED_TTL_MS = (() => {
   return Number.isFinite(v) && v > 0 ? Math.floor(v) : 2_592_000_000;
 })();
 
+const SESSION_START_DEADLINE_MS = (() => {
+  const v = Number(process.env.OPENVIKING_SESSION_START_DEADLINE_MS);
+  return Number.isFinite(v) && v >= 1000 ? Math.floor(v) : 35_000;
+})();
+
+const SKIP_HEURISTIC_COMMIT = ["1", "true", "yes", "on"].includes(
+  String(process.env.OPENVIKING_SESSION_START_SKIP_HEURISTIC_COMMIT || "").trim().toLowerCase(),
+);
+
 function output(obj) {
   const line = JSON.stringify(obj) + "\n";
   // Exit promptly once stdout flushes so aborted/keep-alive undici sockets from
@@ -166,12 +175,16 @@ async function checkPrimaryHealth(stateDir) {
   return false;
 }
 
-async function commitOvSession(ovSessionId, actorPeerId = activePeerId) {
+async function commitOvSession(ovSessionId, actorPeerId = activePeerId, deadlineMs = Infinity) {
   if (!ovSessionId) return null;
+  const remaining = deadlineMs - Date.now();
+  if (remaining <= 0) {
+    return { ok: false, status: 0, timedOut: true, error: { message: "SessionStart deadline reached" } };
+  }
   return requestJSON(
     `/api/v1/sessions/${encodeURIComponent(ovSessionId)}/commit`,
     { method: "POST", body: JSON.stringify({}) },
-    { actorPeerId },
+    { actorPeerId, timeoutMs: Math.max(1, Math.min(cfg.captureTimeoutMs, remaining)) },
   );
 }
 
@@ -216,7 +229,10 @@ function wrapProfileContext(profileBlock) {
   ].join("\n");
 }
 
-async function buildSessionProfileContext(cwd = process.cwd(), { skipPrimary = false, stateDir = getStateDir(cfg) } = {}) {
+async function buildSessionProfileContext(
+  cwd = process.cwd(),
+  { skipPrimary = false, primaryHealthy = false, stateDir = getStateDir(cfg), deadlineMs = Infinity } = {},
+) {
   if (cfg.noAutoInject) {
     log("skip", { stage: "profile_inject", reason: "disabled" });
     return "";
@@ -227,32 +243,46 @@ async function buildSessionProfileContext(cwd = process.cwd(), { skipPrimary = f
       const blocks = await Promise.all(routing.sources.map(async (source) => {
         try {
           if (skipPrimary && source.primary) return "";
-          if (isSourceCoolingDown(source.config.baseUrl, { scope: "health", stateDir })) {
-            log("profile_source_cooldown_skip", { source: source.name });
-            return "";
-          }
           const peerId = resolveEffectivePeerId({ cfg: source.config, cwd }).peerId;
-          const health = await requestReadJSON(source, "/health", {}, {
-            actorPeerId: peerId,
-            timeoutMs: resolveHealthTimeoutMs(source.config.timeoutMs),
-          });
-          if (!health.ok) {
-            if (health.timedOut) {
-              markSourceCooldown(source.config.baseUrl, { scope: "health", stateDir });
+          if (!(source.primary && primaryHealthy)) {
+            if (isSourceCoolingDown(source.config.baseUrl, { scope: "health", stateDir })) {
+              log("profile_source_cooldown_skip", { source: source.name });
+              return "";
             }
-            return "";
+            const health = await requestReadJSON(source, "/health", {}, {
+              actorPeerId: peerId,
+              timeoutMs: resolveHealthTimeoutMs(source.config.timeoutMs),
+            });
+            if (!health.ok) {
+              if (health.timedOut) {
+                markSourceCooldown(source.config.baseUrl, { scope: "health", stateDir });
+              }
+              return "";
+            }
+            clearSourceCooldown(source.config.baseUrl, { scope: "health", stateDir });
           }
-          clearSourceCooldown(source.config.baseUrl, { scope: "health", stateDir });
-          const deadline = Date.now() + Math.min(cfg.timeoutMs, 15000);
-          const request = (path, init, options = {}) => {
-            const remaining = deadline - Date.now();
-            if (remaining <= 0) return Promise.resolve({ ok: false, status: 0, timedOut: true });
-            return requestReadJSON(source, path, init, { ...options, actorPeerId: peerId,
-              timeoutMs: Math.min(Number(options.timeoutMs) || cfg.timeoutMs, remaining) });
+          const profileDeadline = Math.min(Date.now() + cfg.profileTimeoutMs, deadlineMs);
+          let timedOut = false;
+          const request = async (path, init, options = {}) => {
+            const remaining = profileDeadline - Date.now();
+            if (remaining <= 0) {
+              timedOut = true;
+              return { ok: false, status: 0, timedOut: true };
+            }
+            const res = await requestReadJSON(source, path, init, {
+              ...options,
+              actorPeerId: peerId,
+              timeoutMs: Math.max(1, Math.min(Number(options.timeoutMs) || cfg.profileTimeoutMs, remaining)),
+            });
+            if (res.timedOut) timedOut = true;
+            return res;
           };
           const profile = await buildProfileBlock(
             request, Math.floor(cfg.profileTokenBudget / routing.sources.length), peerId,
           );
+          if (timedOut) {
+            markSourceCooldown(source.config.baseUrl, { scope: "health", stateDir });
+          }
           return profile?.block ? formatReadSource(source.name, profile.block) : "";
         } catch (error) {
           logError("profile_source", { source: source.name, error: String(error?.message || error) });
@@ -261,11 +291,29 @@ async function buildSessionProfileContext(cwd = process.cwd(), { skipPrimary = f
       }));
       return wrapProfileContext(blocks.filter(Boolean).join("\n\n"));
     }
+    const profileDeadline = Math.min(Date.now() + cfg.profileTimeoutMs, deadlineMs);
+    let timedOut = false;
+    const boundedRequest = async (path, init, options = {}) => {
+      const remaining = profileDeadline - Date.now();
+      if (remaining <= 0) {
+        timedOut = true;
+        return { ok: false, status: 0, timedOut: true };
+      }
+      const res = await requestJSON(path, init, {
+        ...options,
+        timeoutMs: Math.max(1, Math.min(Number(options.timeoutMs) || cfg.profileTimeoutMs, remaining)),
+      });
+      if (res.timedOut) timedOut = true;
+      return res;
+    };
     const profile = await buildProfileBlock(
-      requestJSON,
+      boundedRequest,
       cfg.profileTokenBudget,
       activePeerId,
     );
+    if (timedOut) {
+      markSourceCooldown(cfg.baseUrl, { scope: "health", stateDir });
+    }
     if (!profile?.block) {
       log("skip", { stage: "profile_inject", reason: "no profile content" });
       return "";
@@ -286,7 +334,7 @@ async function buildSessionProfileContext(cwd = process.cwd(), { skipPrimary = f
   }
 }
 
-async function buildResumeArchiveContext(newSessionId) {
+async function buildResumeArchiveContext(newSessionId, deadlineMs = Infinity) {
   if (!cfg.resumeArchiveInject) {
     log("skip", { stage: "resume_archive", reason: "disabled" });
     return "";
@@ -302,9 +350,13 @@ async function buildResumeArchiveContext(newSessionId) {
     return "";
   }
 
+  const remaining = deadlineMs - Date.now();
+  if (remaining <= 0) return "";
   const ovSessionId = deriveOvSessionId(newSessionId);
   const context = await fetchJSON(
     `/api/v1/sessions/${encodeURIComponent(ovSessionId)}/context?token_budget=${cfg.resumeArchiveTokenBudget}`,
+    {},
+    { timeoutMs: Math.max(1, Math.min(cfg.profileTimeoutMs, remaining)) },
   );
   const additionalContext = formatResumeArchiveContext(ovSessionId, context);
   if (!additionalContext) {
@@ -327,7 +379,7 @@ async function buildResumeArchiveContext(newSessionId) {
  *
  * Returns { committed: bool, ovSessionId: string|null, traceId: string }.
  */
-async function commitAndRelease(observed, reason) {
+async function commitAndRelease(observed, reason, deadlineMs = Infinity) {
   return withSessionLock(observed.codexSessionId, cfg, async () => {
     const state = await loadState(observed.codexSessionId, cfg);
     if (!state.ovSessionId || state.lastUpdatedAt !== observed.lastUpdatedAt
@@ -335,7 +387,7 @@ async function commitAndRelease(observed, reason) {
       return { committed: false, ovSessionId: null, traceId: "" };
     }
     const ovSessionId = state.ovSessionId;
-    const commit = await commitOvSession(ovSessionId, state.workspacePeerId || activePeerId);
+    const commit = await commitOvSession(ovSessionId, state.workspacePeerId || activePeerId, deadlineMs);
     if (!commit?.ok) {
       log("commit", {
         reason,
@@ -361,7 +413,7 @@ async function commitAndRelease(observed, reason) {
     state.ovSessionId = null;
     await saveState(state, { touch: false, cfg });
     return { committed: true, ovSessionId, traceId };
-  }).catch((error) => {
+  }, { deadlineMs }).catch((error) => {
     if (error.code !== "OV_SESSION_LOCKED") throw error;
     logError("session_locked", error);
     return { committed: false, ovSessionId: null, traceId: "" };
@@ -373,7 +425,7 @@ async function commitAndRelease(observed, reason) {
  * anything carries no resume value, so it goes on the idle schedule; a real
  * cursor is kept until COMMITTED_TTL_MS in case the codex session is resumed.
  */
-async function maybeRetireCursorState(observed, ageMs) {
+async function maybeRetireCursorState(observed, ageMs, deadlineMs = Infinity) {
   const hasCursor = Number(observed.capturedTurnCount) > 0;
   const ttl = hasCursor ? COMMITTED_TTL_MS : IDLE_TTL_MS;
   if (ageMs <= ttl) return false;
@@ -385,7 +437,7 @@ async function maybeRetireCursorState(observed, ageMs) {
       capturedTurnCount: state.capturedTurnCount, ageMs, ttlMs: ttl });
     await clearState(state.codexSessionId, cfg);
     return true;
-  }).catch((error) => {
+  }, { deadlineMs }).catch((error) => {
     if (error.code !== "OV_SESSION_LOCKED") throw error;
     logError("session_locked", error);
     return false;
@@ -414,6 +466,7 @@ async function main() {
     return;
   }
 
+  const sessionStartDeadlineMs = Date.now() + SESSION_START_DEADLINE_MS;
   const source = input.source || "unknown";
   const newSessionId = input.session_id || "unknown";
   const cwd = typeof input.cwd === "string" && input.cwd.trim() ? input.cwd : process.cwd();
@@ -426,7 +479,7 @@ async function main() {
         ...state,
         workspacePeerId: effectivePeer.source === "workspace" ? effectivePeer.peerId : "",
       }, { cfg });
-    }).catch((error) => {
+    }, { deadlineMs: sessionStartDeadlineMs }).catch((error) => {
       if (error.code !== "OV_SESSION_LOCKED") throw error;
       logError("session_locked", error);
     });
@@ -452,13 +505,15 @@ async function main() {
     if (!health) {
       logError("health_check", "server unreachable; skipping profile + archive injection");
       if (loadReadRouting(cfg).mode === "combined") {
-        emitSessionStartOutput({ contexts: [await buildSessionProfileContext(cwd, { skipPrimary: true, stateDir })] });
+        emitSessionStartOutput({
+          contexts: [await buildSessionProfileContext(cwd, { skipPrimary: true, stateDir, deadlineMs: sessionStartDeadlineMs })],
+        });
       } else noop();
       return;
     }
     const [profileContext, archiveContext] = await Promise.all([
-      buildSessionProfileContext(cwd, { stateDir }),
-      buildResumeArchiveContext(newSessionId),
+      buildSessionProfileContext(cwd, { primaryHealthy: true, stateDir, deadlineMs: sessionStartDeadlineMs }),
+      buildResumeArchiveContext(newSessionId, sessionStartDeadlineMs),
     ]);
     emitSessionStartOutput({ contexts: [profileContext, archiveContext] });
     return;
@@ -477,12 +532,18 @@ async function main() {
   if (!health) {
     logError("health_check", "server unreachable; skipping profile injection + commit + sweep");
     if (loadReadRouting(cfg).mode === "combined") {
-      emitSessionStartOutput({ contexts: [await buildSessionProfileContext(cwd, { skipPrimary: true, stateDir })] });
+      emitSessionStartOutput({
+        contexts: [await buildSessionProfileContext(cwd, { skipPrimary: true, stateDir, deadlineMs: sessionStartDeadlineMs })],
+      });
     } else noop();
     return;
   }
 
-  const profileContext = await buildSessionProfileContext(cwd, { stateDir });
+  const profileContext = await buildSessionProfileContext(cwd, {
+    primaryHealthy: true,
+    stateDir,
+    deadlineMs: sessionStartDeadlineMs,
+  });
   const now = Date.now();
   const states = await listStates(cfg);
 
@@ -505,7 +566,9 @@ async function main() {
   const heuristicCommits = [];
   const skippedSessionIds = new Set();
 
-  if (recentlyActive.length === 0) {
+  if (SKIP_HEURISTIC_COMMIT) {
+    log("heuristic", { branch: "disabled", action: "skip", reason: "OPENVIKING_SESSION_START_SKIP_HEURISTIC_COMMIT" });
+  } else if (recentlyActive.length === 0) {
     log("heuristic", { branch: "0_active", action: "noop", otherStates: otherStates.length });
   } else if (recentlyActive.length === 1) {
     const target = recentlyActive[0];
@@ -516,6 +579,13 @@ async function main() {
         reason: "no live OV session",
         codexSessionId: target.codexSessionId,
       });
+    } else if (sessionStartDeadlineMs - Date.now() < 3000) {
+      log("heuristic", {
+        branch: "1_active",
+        action: "skip",
+        reason: "deadline_budget_low",
+        codexSessionId: target.codexSessionId,
+      });
     } else {
       log("heuristic", {
         branch: "1_active",
@@ -523,7 +593,7 @@ async function main() {
         codexSessionId: target.codexSessionId,
         ovSessionId: target.ovSessionId,
       });
-      const r = await commitAndRelease(target, "heuristic_1_active");
+      const r = await commitAndRelease(target, "heuristic_1_active", sessionStartDeadlineMs);
       if (r.committed) heuristicCommits.push(r);
     }
   } else {
@@ -550,16 +620,22 @@ async function main() {
     if (typeof s.lastUpdatedAt !== "number") continue;
     const ageMs = now - s.lastUpdatedAt;
     if (!s.ovSessionId) {
-      if (await maybeRetireCursorState(s, ageMs)) retired += 1;
+      if (sessionStartDeadlineMs - Date.now() <= 0) break;
+      if (await maybeRetireCursorState(s, ageMs, sessionStartDeadlineMs)) retired += 1;
       continue;
     }
     if (ageMs <= IDLE_TTL_MS) continue;
+    const remainingMs = sessionStartDeadlineMs - Date.now();
+    if (remainingMs < 3000) {
+      log("idle_sweep_deadline_stop", { remainingMs, skippedSessionId: s.codexSessionId });
+      break;
+    }
     log("idle_sweep", {
       codexSessionId: s.codexSessionId,
       ovSessionId: s.ovSessionId,
       ageMs,
     });
-    const r = await commitAndRelease(s, "idle_ttl");
+    const r = await commitAndRelease(s, "idle_ttl", sessionStartDeadlineMs);
     if (r.committed) idleCommits.push(r);
   }
 

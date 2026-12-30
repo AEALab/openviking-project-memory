@@ -463,3 +463,87 @@ test("auto-capture skips compacted history after transcript shrink", async () =>
     await rm(stateDir, { recursive: true, force: true });
   }
 });
+
+test("sendSessionMessages splits batches on HTTP 413 and compacts single oversized messages", async () => {
+  const { sendSessionMessages } = await import("./shared/batch-send.mjs");
+  const received = [];
+  const cursorSteps = [];
+  const MAX_BODY_BYTES = 20_000;
+
+  const fetchJSON = async (_path, init) => {
+    const bytes = Buffer.byteLength(init.body, "utf8");
+    if (bytes > MAX_BODY_BYTES) {
+      return { ok: false, status: 413, error: { message: "Payload Too Large" } };
+    }
+    const parsed = JSON.parse(init.body);
+    received.push(...parsed.messages);
+    return { ok: true, status: 200, result: { ok: true } };
+  };
+
+  const payloads = [
+    { role: "user", content: "msg-1 " + "a".repeat(6000) },
+    { role: "assistant", content: "msg-2 " + "b".repeat(6000) },
+    { role: "user", parts: [{ type: "tool", tool_name: "shell", tool_output: "x".repeat(30_000) }] },
+    { role: "assistant", content: "msg-4 " + "c".repeat(6000) },
+  ];
+
+  const result = await sendSessionMessages(fetchJSON, "sess-413", payloads, {
+    onSent: async (n) => { cursorSteps.push(n); },
+  });
+
+  assert.equal(result.sent, 4);
+  assert.equal(result.failed, 0);
+  assert.equal(received.length, 4);
+  assert.equal(cursorSteps.reduce((a, b) => a + b, 0), 4);
+  assert.match(received[2].parts[0].tool_output, /\[truncated due to payload size limit\]$/);
+});
+
+test("auto-capture uses fast health timeout, marks health cooldown, and respects capture deadline", async () => {
+  const stateDir = await mkdtemp(join(tmpdir(), "ov-auto-capture-health-"));
+  const transcriptPath = join(stateDir, "transcript.jsonl");
+  let healthCalls = 0;
+
+  try {
+    await writeFile(
+      transcriptPath,
+      JSON.stringify({ payload: { message: { role: "user", content: "remember capture health probe" } } }),
+    );
+    await withMockOpenViking(async (req, res) => {
+      const url = new URL(req.url, "http://127.0.0.1");
+      if (url.pathname === "/health") {
+        healthCalls += 1;
+        // Stall intentionally
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    }, async (baseUrl) => {
+      const env = {
+        OPENVIKING_AUTO_CAPTURE: "1",
+        OPENVIKING_CODEX_STATE_DIR: stateDir,
+        OPENVIKING_CONFIG_FILE: join(stateDir, "missing-ov.conf"),
+        OPENVIKING_CLI_CONFIG_FILE: join(stateDir, "missing-ovcli.conf"),
+        OPENVIKING_CREDENTIAL_SOURCE: "env",
+        OPENVIKING_WRITE_PATH_ASYNC: "0",
+        OPENVIKING_CAPTURE_TIMEOUT_MS: "15000",
+        OPENVIKING_HEALTH_TIMEOUT_MS: "300",
+        OPENVIKING_SOURCE_COOLDOWN_MS: "60000",
+        OPENVIKING_URL: baseUrl,
+      };
+      const t0 = Date.now();
+      await runAutoCapture({ session_id: "cap-health", transcript_path: transcriptPath }, env);
+      const firstElapsed = Date.now() - t0;
+      assert.equal(healthCalls, 1);
+      assert.ok(firstElapsed < 3000, `expected fast health cutoff instead of 15s captureTimeoutMs, took ${firstElapsed}ms`);
+
+      // Lock must be released and second run must skip via health cooldown without probing /health again.
+      const t1 = Date.now();
+      await runAutoCapture({ session_id: "cap-health", transcript_path: transcriptPath }, env);
+      const secondElapsed = Date.now() - t1;
+      assert.equal(healthCalls, 1, "second capture must skip /health during cooldown");
+      assert.ok(secondElapsed < 1000, `expected cooldown skip to be instant, took ${secondElapsed}ms`);
+    });
+  } finally {
+    await rm(stateDir, { recursive: true, force: true });
+  }
+});

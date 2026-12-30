@@ -1,5 +1,6 @@
 // Community modification (2026-11-05): shared read-mode command and directory validation.
-import { mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
@@ -191,7 +192,7 @@ export async function requestReadJSON(source, path, init = {}, options = {}) {
   } finally { clearTimeout(timer); }
 }
 
-const DEFAULT_HEALTH_TIMEOUT_MS = 1500;
+const DEFAULT_HEALTH_TIMEOUT_MS = 2000;
 const DEFAULT_SOURCE_COOLDOWN_MS = 60_000;
 
 export function resolveHealthTimeoutMs(fallbackTimeoutMs = DEFAULT_HEALTH_TIMEOUT_MS, env = process.env) {
@@ -214,46 +215,44 @@ export function resolveSourceCooldownMs(env = process.env) {
   return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : DEFAULT_SOURCE_COOLDOWN_MS;
 }
 
-function cooldownFilePath(stateDir) {
+function cooldownEntryPath(stateDir, baseUrl, scope = "health") {
   const dir = text(stateDir);
-  if (!dir) return "";
-  return join(dir, "source-health", "cooldown.json");
-}
-
-function sourceCooldownKey(baseUrl, scope = "health") {
   const normalized = normalizeConnectionUrl(baseUrl).replace(/\/+$/, "");
-  return normalized ? `${scope}:${normalized}` : "";
+  const safeScope = String(scope || "health").replace(/[^a-zA-Z0-9_-]/g, "_");
+  if (!dir || !normalized) return "";
+  const hash = createHash("sha256").update(normalized).digest("hex").slice(0, 16);
+  return join(dir, "source-health", `${safeScope}-${hash}.json`);
 }
 
-function readCooldownStore(filePath) {
-  if (!filePath) return {};
+function readCooldownEntry(filePath) {
+  if (!filePath) return null;
   try {
     const data = JSON.parse(readFileSync(filePath, "utf8"));
-    return data && typeof data === "object" && !Array.isArray(data) ? data : {};
+    return data && typeof data === "object" && !Array.isArray(data) ? data : null;
   } catch {
-    return {};
+    return null;
   }
 }
 
-function writeCooldownStore(filePath, store) {
+function writeCooldownEntry(filePath, entry) {
   if (!filePath) return;
+  const tmp = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
   try {
     mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
-    const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-    writeFileSync(tmp, JSON.stringify(store, null, 2) + "\n", { mode: 0o600 });
+    writeFileSync(tmp, JSON.stringify(entry) + "\n", { mode: 0o600 });
     renameSync(tmp, filePath);
   } catch {
+    try { unlinkSync(tmp); } catch { /* ignore */ }
     // Best-effort cooldown persistence must never break hook execution.
   }
 }
 
 export function isSourceCoolingDown(baseUrl, { scope = "health", stateDir = "", now = Date.now(), env = process.env } = {}) {
   if (resolveSourceCooldownMs(env) <= 0 || !baseUrl || !stateDir) return false;
-  const store = readCooldownStore(cooldownFilePath(stateDir));
   const scopes = scope === "search" ? ["health", "search"] : [scope];
   for (const candidate of scopes) {
-    const key = sourceCooldownKey(baseUrl, candidate);
-    const until = Number(store[key]?.until || 0);
+    const entry = readCooldownEntry(cooldownEntryPath(stateDir, baseUrl, candidate));
+    const until = Number(entry?.until || 0);
     if (Number.isFinite(until) && until > now) return true;
   }
   return false;
@@ -268,35 +267,30 @@ export function markSourceCooldown(baseUrl, {
 } = {}) {
   const ttl = cooldownMs !== undefined ? Math.max(0, Math.floor(Number(cooldownMs) || 0)) : resolveSourceCooldownMs(env);
   if (ttl <= 0 || !baseUrl || !stateDir) return false;
-  const key = sourceCooldownKey(baseUrl, scope);
-  if (!key) return false;
-  const filePath = cooldownFilePath(stateDir);
-  const store = readCooldownStore(filePath);
-  for (const [entryKey, entry] of Object.entries(store)) {
-    if (!(Number(entry?.until) > now)) delete store[entryKey];
-  }
-  store[key] = { until: now + ttl, updatedAt: now };
-  writeCooldownStore(filePath, store);
+  const filePath = cooldownEntryPath(stateDir, baseUrl, scope);
+  if (!filePath) return false;
+  writeCooldownEntry(filePath, { until: now + ttl, updatedAt: now });
   return true;
 }
 
 export function clearSourceCooldown(baseUrl, { scope = "health", stateDir = "" } = {}) {
   if (!baseUrl || !stateDir) return false;
-  const key = sourceCooldownKey(baseUrl, scope);
-  if (!key) return false;
-  const filePath = cooldownFilePath(stateDir);
-  const store = readCooldownStore(filePath);
-  if (!Object.prototype.hasOwnProperty.call(store, key)) return false;
-  delete store[key];
-  writeCooldownStore(filePath, store);
-  return true;
+  const filePath = cooldownEntryPath(stateDir, baseUrl, scope);
+  if (!filePath) return false;
+  try {
+    unlinkSync(filePath);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function formatReadSource(name, content) {
   const label = String(name).replace(/[&<>"']/g, (char) => ({
     "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&apos;",
   })[char]);
+  const safeContent = String(content).replace(/<\/?openviking-read-source\b[^>]*>/gi, "openviking read source marker");
   return '<openviking-read-source name="' + label + '">\n'
     + "OpenViking source: " + label + '. Use MCP _ov_source="' + label + '" for follow-up reads.\n'
-    + String(content) + "\n</openviking-read-source>";
+    + safeContent + "\n</openviking-read-source>";
 }

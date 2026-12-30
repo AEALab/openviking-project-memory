@@ -293,3 +293,13 @@ test("a timed-out search enters search cooldown without blocking SessionStart pr
     assert.match(started, /team unique profile/);
   }, { teamBehavior: "stall" });
 });
+
+test("combined SessionStart avoids duplicate /health probes on primary when checkPrimaryHealth already passed", async () => {
+  await fixture(async ({ local, team, run }) => {
+    const started = context(await run("session-start-commit.mjs", startupInput));
+    assert.match(started, /local unique profile/);
+    assert.match(started, /team unique profile/);
+    assert.equal(local.requests.filter((r) => r.path === "/health").length, 1, "primary /health must be probed once, not twice");
+    assert.equal(team.requests.filter((r) => r.path === "/health").length, 1);
+  });
+});
