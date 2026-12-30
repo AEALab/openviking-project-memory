@@ -61,15 +61,28 @@ export function buildUpstreamEnv(env = process.env, extra = {}) {
     ...env,
     OPENVIKING_CODEX_STATE_DIR: getAntigravityStateDir(env),
     OPENVIKING_DEBUG_LOG: getAntigravityLogPath(env),
+    OPENVIKING_HARNESS: env.OPENVIKING_HARNESS ?? "antigravity",
     // Default off on Antigravity so single-library recall does not spawn `codex exec`
     // unless the user explicitly enables it with OPENVIKING_RECALL_COMPRESS=1.
     OPENVIKING_RECALL_COMPRESS: env.OPENVIKING_RECALL_COMPRESS ?? "0",
-    // Keep per-request and recall budgets tight so one stalled source in combined
-    // mode cannot cause multi-second stalls on every turn.
-    OPENVIKING_TIMEOUT_MS: env.OPENVIKING_TIMEOUT_MS ?? "3500",
-    OPENVIKING_RECALL_TIMEOUT_MS: env.OPENVIKING_RECALL_TIMEOUT_MS ?? "6000",
-    OPENVIKING_HEALTH_TIMEOUT_MS: env.OPENVIKING_HEALTH_TIMEOUT_MS ?? "1500",
-    OPENVIKING_MCP_DISCOVERY_TIMEOUT_MS: env.OPENVIKING_MCP_DISCOVERY_TIMEOUT_MS ?? "2500",
+    OPENVIKING_TIMEOUT_MS: env.OPENVIKING_TIMEOUT_MS ?? "8000",
+    OPENVIKING_RECALL_TIMEOUT_MS: env.OPENVIKING_RECALL_TIMEOUT_MS ?? "12000",
+    OPENVIKING_HEALTH_TIMEOUT_MS: env.OPENVIKING_HEALTH_TIMEOUT_MS ?? "2000",
+    OPENVIKING_PROFILE_TIMEOUT_MS: env.OPENVIKING_PROFILE_TIMEOUT_MS ?? "8000",
+    OPENVIKING_MCP_TIMEOUT_MS: env.OPENVIKING_MCP_TIMEOUT_MS ?? "30000",
+    OPENVIKING_MCP_DISCOVERY_TIMEOUT_MS: env.OPENVIKING_MCP_DISCOVERY_TIMEOUT_MS ?? "5000",
+    ...extra,
+  };
+}
+
+export function buildMcpUpstreamEnv(env = process.env, extra = {}) {
+  return {
+    ...env,
+    OPENVIKING_CODEX_STATE_DIR: getAntigravityStateDir(env),
+    OPENVIKING_DEBUG_LOG: getAntigravityLogPath(env),
+    OPENVIKING_HARNESS: env.OPENVIKING_HARNESS ?? "antigravity",
+    OPENVIKING_MCP_TIMEOUT_MS: env.OPENVIKING_MCP_TIMEOUT_MS ?? "30000",
+    OPENVIKING_MCP_DISCOVERY_TIMEOUT_MS: env.OPENVIKING_MCP_DISCOVERY_TIMEOUT_MS ?? "5000",
     ...extra,
   };
 }
@@ -100,21 +113,6 @@ export function loadRecallSessionState(sessionId, env = process.env) {
 
 export function saveRecallSessionState(sessionId, state, env = process.env) {
   saveSharedRecallSessionState(getAntigravityStateDir(env), sessionId, state);
-}
-
-export function isDuplicateRecallPrompt(sessionId, promptHash, env = process.env) {
-  if (!sessionId || !promptHash) return false;
-  return loadRecallSessionState(sessionId, env).lastPromptHash === promptHash;
-}
-
-export function recordRecallPrompt(sessionId, promptHash, env = process.env) {
-  if (!sessionId || !promptHash) return;
-  const current = loadRecallSessionState(sessionId, env);
-  saveRecallSessionState(sessionId, {
-    ...current,
-    lastPromptHash: promptHash,
-    recalledOnce: true,
-  }, env);
 }
 
 export async function readStdinText(stream = process.stdin) {
@@ -161,11 +159,13 @@ export function appendAdapterLog(hookName, event, details = {}, env = process.en
   }
 }
 
-export function runUpstreamScript(scriptPath, { cwd, env, stdinPayload, timeoutMs = 40000 }) {
+export function runUpstreamScript(scriptPath, { cwd, env, stdinPayload, timeoutMs = 40000, killGraceMs = 3000 }) {
   return new Promise((resolvePromise) => {
     let stdout = "";
     let stderr = "";
     let settled = false;
+    let timedOut = false;
+    let killTimer = null;
 
     const child = spawn(process.execPath, [scriptPath], {
       cwd,
@@ -177,14 +177,21 @@ export function runUpstreamScript(scriptPath, { cwd, env, stdinPayload, timeoutM
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
       resolvePromise(result);
     };
 
     const timer = setTimeout(() => {
+      timedOut = true;
       try {
-        child.kill("SIGKILL");
+        child.kill("SIGTERM");
       } catch { /* ignore */ }
-      finish({ ok: false, timedOut: true, code: null, stdout, stderr, json: null });
+      killTimer = setTimeout(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch { /* ignore */ }
+        finish({ ok: false, timedOut: true, code: null, stdout, stderr, json: null });
+      }, Math.max(50, killGraceMs));
     }, Math.max(1000, timeoutMs));
 
     child.stdout.on("data", (chunk) => {
@@ -198,6 +205,10 @@ export function runUpstreamScript(scriptPath, { cwd, env, stdinPayload, timeoutM
       finish({ ok: false, timedOut: false, code: null, stdout, stderr: String(error?.message || error), json: null });
     });
     child.on("close", (code) => {
+      if (timedOut) {
+        finish({ ok: false, timedOut: true, code, stdout, stderr, json: null });
+        return;
+      }
       let json = null;
       const trimmed = stdout.trim();
       if (trimmed) {

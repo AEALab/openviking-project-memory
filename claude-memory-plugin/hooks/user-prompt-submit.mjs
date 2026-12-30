@@ -58,16 +58,26 @@ async function main() {
 
   const upstreamRoot = resolveUpstreamPluginRoot();
   const scriptPath = join(upstreamRoot, "scripts", "auto-recall.mjs");
+  const excludeUris = Array.isArray(gate.sessionState?.seenUris) ? gate.sessionState.seenUris : [];
+  const upstreamEnv = buildUpstreamEnv(process.env, {
+    OPENVIKING_RECALL_GUARD_BYPASS: "1",
+    ...(excludeUris.length > 0 ? { OPENVIKING_RECALL_EXCLUDE_URIS: JSON.stringify(excludeUris) } : {}),
+  });
+  const recallBudgetMs = Number(upstreamEnv.OPENVIKING_RECALL_TIMEOUT_MS || 12000);
+  const scriptTimeoutMs = Math.max(
+    18000,
+    (Number.isFinite(recallBudgetMs) && recallBudgetMs > 0 ? recallBudgetMs : 12000) + 6000,
+  );
 
   const result = await runUpstreamScript(scriptPath, {
     cwd: workspaceCwd,
-    env: buildUpstreamEnv(process.env, { OPENVIKING_RECALL_GUARD_BYPASS: "1" }),
+    env: upstreamEnv,
     stdinPayload: {
       prompt,
       session_id: sessionId || undefined,
       cwd: workspaceCwd,
     },
-    timeoutMs: 40000,
+    timeoutMs: scriptTimeoutMs,
   });
 
   if (!result.ok || !result.json) {

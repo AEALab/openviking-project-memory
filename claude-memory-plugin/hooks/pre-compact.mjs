@@ -52,7 +52,9 @@ async function main() {
 
     const result = await runUpstreamScript(scriptPath, {
       cwd: workspaceCwd,
-      env: buildUpstreamEnv(process.env),
+      env: buildUpstreamEnv(process.env, {
+        OPENVIKING_CAPTURE_DEADLINE_MS: process.env.OPENVIKING_CAPTURE_DEADLINE_MS ?? "48000",
+      }),
       stdinPayload: {
         session_id: sessionId,
         transcript_path: tempTranscript,

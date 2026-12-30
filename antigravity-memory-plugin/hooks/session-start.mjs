@@ -36,7 +36,9 @@ async function main() {
 
   const result = await runUpstreamScript(scriptPath, {
     cwd: workspaceCwd,
-    env: buildUpstreamEnv(process.env),
+    env: buildUpstreamEnv(process.env, {
+      OPENVIKING_SESSION_START_SKIP_HEURISTIC_COMMIT: process.env.OPENVIKING_SESSION_START_SKIP_HEURISTIC_COMMIT ?? "1",
+    }),
     stdinPayload: upstreamPayload,
     timeoutMs: 40000,
   });

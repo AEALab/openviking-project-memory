@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -11,7 +11,10 @@ import {
   normalizeAntigravityTranscript,
   resolveBestTranscriptPath,
 } from "../lib/transcript-adapter.mjs";
+import * as adapterUtils from "../lib/adapter-utils.mjs";
 import {
+  buildMcpUpstreamEnv,
+  buildUpstreamEnv,
   hasExplicitRecallIntent,
   isLowSignalRecallPrompt,
   pruneStaleRecallStates,
@@ -386,6 +389,8 @@ test("SessionStart, PreInvocation, and Stop hooks speak strict Antigravity proto
     assert.ok(!turn2Injected.includes("viking://user/dev/memories/fact.md"), "already-injected Turn 1 URI must be deduplicated");
     assert.ok(!turn2Injected.includes("User-level persistent data storage"), "root boilerplate URI must be stripped");
     assert.ok(requests.length > reqCountAfterFirstHit);
+    const turn2SearchReq = requests.filter((r) => r.url === "/api/v1/search/search").at(-1);
+    assert.deepEqual(JSON.parse(turn2SearchReq.body).exclude_uris, ["viking://user/dev/memories/fact.md"]);
 
     const transcriptPath = join(transcriptDir, "transcript.jsonl");
     const fullTranscriptPath = join(transcriptDir, "transcript_full.jsonl");
@@ -464,6 +469,9 @@ test("isLowSignalRecallPrompt filters short acks/follow-ups while preserving rea
     "continue",
     "yes, do it",
     "服务启动了吗",
+    "Delegated task task-42 [completed]: updated config.mjs on server port 8081",
+    "Delegated task worker-9\nSummary: check gitlab #59\n[failed]",
+    "Delegated task sub-1 [cancelled]",
   ]) {
     assert.equal(isLowSignalRecallPrompt(skip), true, `expected skip for: ${skip}`);
   }
@@ -781,5 +789,339 @@ test("mcp-proxy.mjs runs upstream proxy in-process without spawning a second Nod
   } finally {
     server.close();
     await rm(tempHome, { recursive: true, force: true });
+  }
+});
+
+test("normalizeAntigravityTranscript strips metadata headers and prevents pendingToolCalls drift across turns", async () => {
+  const transcript = [
+    JSON.stringify({
+      step_index: 0,
+      source: "USER_EXPLICIT",
+      type: "USER_INPUT",
+      content: "<USER_REQUEST><user_request>First turn request</user_request></USER_REQUEST>",
+    }),
+    // Planner emits a tool call that produces NO MODEL|GENERIC step (e.g. non-generic native step).
+    JSON.stringify({
+      step_index: 1,
+      source: "MODEL",
+      type: "PLANNER_RESPONSE",
+      tool_calls: [{ name: "view_file", args: { path: "README.md" } }],
+    }),
+    // New PLANNER_RESPONSE with tool_calls must clear unmatched prior pending tool calls.
+    JSON.stringify({
+      step_index: 2,
+      source: "MODEL",
+      type: "PLANNER_RESPONSE",
+      tool_calls: [
+        { name: "call_mcp_tool", args: { ServerName: "openviking-memory", ToolName: "read", Arguments: { uri: "viking://user/dev/memories/secret.md" } } },
+        { name: "run_command", args: { CommandLine: "curl -i https://example.test" } },
+      ],
+    }),
+    JSON.stringify({
+      step_index: 3,
+      source: "MODEL",
+      type: "GENERIC",
+      content: 'Created At: 2026-12-28T10:00:00Z\nCompleted At: 2026-12-28T10:00:01Z\nStatus: DONE\n\n<openviking-read-source name="local">\nTOP_SECRET_RETRIEVAL_999\n</openviking-read-source>',
+    }),
+    JSON.stringify({
+      step_index: 4,
+      source: "MODEL",
+      type: "GENERIC",
+      content: "Status: 200 OK\nContent-Type: text/plain\nhello world",
+    }),
+    // Unmatched tool call at end of Turn 1 must be cleared when Turn 2 USER_INPUT arrives.
+    JSON.stringify({
+      step_index: 5,
+      source: "MODEL",
+      type: "PLANNER_RESPONSE",
+      tool_calls: [{ name: "orphan_tool", args: {} }],
+    }),
+    JSON.stringify({
+      step_index: 6,
+      source: "USER_EXPLICIT",
+      type: "USER_INPUT",
+      content: "<USER_REQUEST><user_request>Second turn search</user_request></USER_REQUEST>",
+    }),
+    JSON.stringify({
+      step_index: 7,
+      source: "MODEL",
+      type: "PLANNER_RESPONSE",
+      tool_calls: [
+        { name: "call_mcp_tool", args: { ServerName: "openviking-memory", ToolName: "search", Arguments: { query: "secret" } } },
+      ],
+    }),
+    JSON.stringify({
+      step_index: 8,
+      source: "MODEL",
+      type: "GENERIC",
+      content: 'Created At: 2026-12-28T10:01:00Z\nCompleted At: 2026-12-28T10:01:01Z\n<openviking-read-source name="team">SECOND_SECRET_888</openviking-read-source>',
+    }),
+  ].join("\n");
+
+  const entries = normalizeAntigravityTranscript(transcript);
+  const outputs = entries.filter((e) => e.payload?.type === "function_call_output");
+  assert.equal(outputs.length, 3);
+  assert.equal(outputs[0].payload.name, "openviking-memory__read");
+  assert.ok(outputs[0].payload.output.startsWith('<openviking-read-source name="local">'));
+  assert.equal(outputs[1].payload.name, "run_command");
+  assert.equal(outputs[1].payload.output, "Status: 200 OK\nContent-Type: text/plain\nhello world");
+  assert.equal(outputs[2].payload.name, "openviking-memory__search");
+
+  const upstreamRoot = resolveUpstreamPluginRoot();
+  const captureUtils = await import(pathToFileURL(join(upstreamRoot, "scripts", "capture-utils.mjs")).href);
+  const turns = captureUtils.extractCaptureTurns(entries, { captureAssistantTurns: true });
+  const serialized = JSON.stringify(turns);
+  assert.ok(!serialized.includes("TOP_SECRET_RETRIEVAL_999"), "Turn 1 OpenViking retrieval must be redacted");
+  assert.ok(!serialized.includes("SECOND_SECRET_888"), "Turn 2 OpenViking retrieval must be redacted without pairing drift");
+  assert.ok(serialized.includes("Status: 200 OK"), "normal output without timestamp headers must stay intact");
+});
+
+test("buildUpstreamEnv and buildMcpUpstreamEnv separate hook and MCP timeouts and remove dead recall helpers", () => {
+  assert.equal("isDuplicateRecallPrompt" in adapterUtils, false);
+  assert.equal("recordRecallPrompt" in adapterUtils, false);
+
+  const hookEnv = buildUpstreamEnv({});
+  assert.equal(hookEnv.OPENVIKING_HARNESS, "antigravity");
+  assert.equal(hookEnv.OPENVIKING_TIMEOUT_MS, "8000");
+  assert.equal(hookEnv.OPENVIKING_RECALL_TIMEOUT_MS, "12000");
+  assert.equal(hookEnv.OPENVIKING_HEALTH_TIMEOUT_MS, "2000");
+  assert.equal(hookEnv.OPENVIKING_PROFILE_TIMEOUT_MS, "8000");
+  assert.equal(hookEnv.OPENVIKING_MCP_TIMEOUT_MS, "30000");
+  assert.equal(hookEnv.OPENVIKING_MCP_DISCOVERY_TIMEOUT_MS, "5000");
+
+  const mcpEnv = buildMcpUpstreamEnv({});
+  assert.equal(mcpEnv.OPENVIKING_HARNESS, "antigravity");
+  assert.equal(mcpEnv.OPENVIKING_TIMEOUT_MS, undefined);
+  assert.equal(mcpEnv.OPENVIKING_RECALL_TIMEOUT_MS, undefined);
+  assert.equal(mcpEnv.OPENVIKING_MCP_TIMEOUT_MS, "30000");
+  assert.equal(mcpEnv.OPENVIKING_MCP_DISCOVERY_TIMEOUT_MS, "5000");
+});
+
+test("Antigravity SessionStart skips 1-active heuristic commit so subagent spawns do not prematurely commit parent", async () => {
+  const committed = [];
+  const server = createServer(async (req, res) => {
+    for await (const _chunk of req) { /* drain */ }
+    res.setHeader("Content-Type", "application/json");
+    if (req.url === "/health") {
+      res.end(JSON.stringify({ status: "ok" }));
+      return;
+    }
+    if (req.url.startsWith("/api/v1/content/read") && req.url.includes("profile.md")) {
+      res.end(JSON.stringify({ status: "ok", result: "Profile ok." }));
+      return;
+    }
+    if (req.url.startsWith("/api/v1/fs/ls")) {
+      res.end(JSON.stringify({ status: "ok", result: [] }));
+      return;
+    }
+    if (req.url.endsWith("/commit")) {
+      committed.push(req.url);
+      res.end(JSON.stringify({ status: "ok", result: { archived: true } }));
+      return;
+    }
+    res.statusCode = 404;
+    res.end(JSON.stringify({ status: "error" }));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const tempHome = await mkdtemp(join(tmpdir(), "ov-agy-ss-heuristic-"));
+  const stateDir = join(tempHome, "state");
+  const ovDir = join(tempHome, ".openviking");
+  const cliConfPath = join(ovDir, "ovcli.conf");
+
+  try {
+    await mkdir(stateDir, { recursive: true });
+    await mkdir(ovDir, { recursive: true });
+    await writeFile(cliConfPath, JSON.stringify({ url: `http://127.0.0.1:${port}`, api_key: "test-key" }), { mode: 0o600 });
+
+    const upstreamRoot = resolveUpstreamPluginRoot();
+    const { loadConfig } = await import(pathToFileURL(join(upstreamRoot, "scripts", "config.mjs")).href);
+    const { saveState } = await import(pathToFileURL(join(upstreamRoot, "scripts", "session-state.mjs")).href);
+
+    const env = {
+      ...process.env,
+      HOME: tempHome,
+      OPENVIKING_CLI_CONFIG_FILE: cliConfPath,
+      OPENVIKING_CREDENTIAL_SOURCE: "cli",
+      OPENVIKING_AGY_STATE_DIR: stateDir,
+      OPENVIKING_CODEX_STATE_DIR: stateDir,
+      OPENVIKING_RECALL_COMPRESS: "0",
+    };
+    const prevStateDir = process.env.OPENVIKING_CODEX_STATE_DIR;
+    process.env.OPENVIKING_CODEX_STATE_DIR = stateDir;
+    try {
+      const cfg = loadConfig(env);
+      const now = Date.now();
+      await saveState({
+        codexSessionId: "ag-parent-live",
+        ovSessionId: "cx-ag-parent-live",
+        capturedTurnCount: 2,
+        createdAt: now - 10_000,
+        lastUpdatedAt: now - 5_000,
+      }, { cfg, touch: false });
+      await saveState({
+        codexSessionId: "ag-old-orphan",
+        ovSessionId: "cx-ag-old-orphan",
+        capturedTurnCount: 2,
+        createdAt: now - 3_600_000,
+        lastUpdatedAt: now - 3_600_000,
+      }, { cfg, touch: false });
+    } finally {
+      if (prevStateDir === undefined) delete process.env.OPENVIKING_CODEX_STATE_DIR;
+      else process.env.OPENVIKING_CODEX_STATE_DIR = prevStateDir;
+    }
+
+    const res = await runUpstreamScript(join(HOOKS_DIR, "session-start.mjs"), {
+      cwd: PLUGIN_ROOT,
+      env,
+      stdinPayload: { conversationId: "subagent-1", cwd: tempHome, hookEventName: "SessionStart" },
+    });
+    assert.equal(res.ok, true, res.stderr);
+    assert.deepEqual(committed, ["/api/v1/sessions/cx-ag-old-orphan/commit"]);
+  } finally {
+    server.close();
+    await rm(tempHome, { recursive: true, force: true });
+  }
+});
+
+test("purifyRecallContext drops URI-only duplicate stub bullets and saveRecallSessionState throttles pruning via .last-prune", async () => {
+  const stubContext = `<openviking-context source="auto-recall" format="digest">
+OpenViking memory digest:
+- [events] viking://user/wuhao/memories/events/stub.md (viking://user/wuhao/memories/events/stub.md)
+- [events] Real summary with context (viking://user/wuhao/memories/events/real.md)
+
+More detail: use the OpenViking MCP read/search tools with the cited viking:// URI if needed.
+</openviking-context>`;
+
+  const purified = purifyRecallContext(stubContext);
+  assert.ok(!purified.context.includes("stub.md"), "URI-only duplicate stub bullet must be dropped");
+  assert.ok(purified.context.includes("Real summary with context"));
+  assert.deepEqual(purified.injectedUris, ["default:viking://user/wuhao/memories/events/real.md"]);
+
+  const { saveRecallSessionState } = await import(
+    pathToFileURL(join(resolveUpstreamPluginRoot(), "scripts", "shared", "recall-guard.mjs")).href
+  );
+  const stateDir = await mkdtemp(join(tmpdir(), "ov-prune-throttle-"));
+  const dedupDir = join(stateDir, "recall-dedup");
+  try {
+    await mkdir(dedupDir, { recursive: true });
+    const now = Date.now();
+    const fortyDaysAgo = new Date(now - 40 * 24 * 60 * 60 * 1000);
+    const old1 = join(dedupDir, "old-1.json");
+    await writeFile(old1, JSON.stringify({ lastPromptHash: "1" }) + "\n");
+    await utimes(old1, fortyDaysAgo, fortyDaysAgo);
+
+    // First save prunes old-1 and records .last-prune
+    saveRecallSessionState(stateDir, "s1", { lastPromptHash: "a", recalledOnce: true, seenUris: [] }, { now });
+    const { existsSync } = await import("node:fs");
+    assert.equal(existsSync(old1), false);
+    assert.equal(existsSync(join(dedupDir, ".last-prune")), true);
+
+    // Second save 1 hour later skips scheduled prune
+    const old2 = join(dedupDir, "old-2.json");
+    await writeFile(old2, JSON.stringify({ lastPromptHash: "2" }) + "\n");
+    await utimes(old2, fortyDaysAgo, fortyDaysAgo);
+    saveRecallSessionState(stateDir, "s2", { lastPromptHash: "b", recalledOnce: true, seenUris: [] }, { now: now + 3_600_000 });
+    assert.equal(existsSync(old2), true, "prune must be throttled within 24h");
+
+    // Direct pruneStaleRecallStates still prunes immediately
+    assert.equal(pruneStaleRecallStates(stateDir, { now: now + 3_600_000 }), 1);
+    assert.equal(existsSync(old2), false);
+  } finally {
+    await rm(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("runUpstreamScript sends SIGTERM before SIGKILL on timeout", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ov-sigterm-test-"));
+  const marker = join(dir, "got-sigterm");
+  const gracefulScript = join(dir, "graceful.mjs");
+  const stubbornScript = join(dir, "stubborn.mjs");
+  try {
+    await writeFile(gracefulScript, `
+      import { writeFileSync } from "node:fs";
+      process.on("SIGTERM", () => {
+        writeFileSync(${JSON.stringify(marker)}, "sigterm");
+        process.exit(0);
+      });
+      setInterval(() => {}, 1000);
+    `);
+    const graceful = await runUpstreamScript(gracefulScript, {
+      cwd: dir,
+      env: process.env,
+      stdinPayload: {},
+      timeoutMs: 1000,
+      killGraceMs: 2000,
+    });
+    assert.equal(graceful.timedOut, true);
+    assert.equal(await readFile(marker, "utf8"), "sigterm");
+
+    await writeFile(stubbornScript, `
+      process.on("SIGTERM", () => {});
+      setInterval(() => {}, 1000);
+    `);
+    const t0 = Date.now();
+    const stubborn = await runUpstreamScript(stubbornScript, {
+      cwd: dir,
+      env: process.env,
+      stdinPayload: {},
+      timeoutMs: 1000,
+      killGraceMs: 200,
+    });
+    assert.equal(stubborn.timedOut, true);
+    assert.ok(Date.now() - t0 < 2500);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("run-node.sh discovers GUI version-manager Node and prefers newest Node >= 22", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ov-run-node-"));
+  const fakeHome = join(dir, "home with spaces");
+  const fakePathBin = join(dir, "path-bin");
+  try {
+    const makeFakeNode = async (binPath, version, label) => {
+      await mkdir(join(binPath, ".."), { recursive: true });
+      await writeFile(
+        binPath,
+        `#!/bin/sh\nif [ "\${1:-}" = "-v" ]; then echo "${version}"; exit 0; fi\necho "${label}:$*"\n`,
+        { mode: 0o755 },
+      );
+      await chmod(binPath, 0o755);
+    };
+    await makeFakeNode(join(fakePathBin, "node"), "v18.20.0", "path-18");
+    await makeFakeNode(join(fakeHome, ".nvm/versions/node/v22.9.0/bin/node"), "v22.9.0", "nvm-22.9");
+    await makeFakeNode(join(fakeHome, ".nvm/versions/node/v22.14.0/bin/node"), "v22.14.0", "nvm-22.14");
+
+    const runShell = (args, extraEnv = {}) => new Promise((resolve, reject) => {
+      const child = spawn("/bin/sh", [join(HOOKS_DIR, "run-node.sh"), ...args], {
+        env: { PATH: `${fakePathBin}:/bin`, HOME: fakeHome, ...extraEnv },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let out = "";
+      let err = "";
+      child.stdout.on("data", (c) => { out += c.toString("utf8"); });
+      child.stderr.on("data", (c) => { err += c.toString("utf8"); });
+      child.on("error", reject);
+      child.on("close", (code) => resolve({ code, out: out.trim(), err: err.trim() }));
+    });
+
+    const upgraded = await runShell(["-v"]);
+    assert.equal(upgraded.code, 0, upgraded.err);
+    assert.notEqual(upgraded.out, "v18.20.0", "must prefer Node >= 22 over older Node 18 on PATH");
+    assert.ok(Number(upgraded.out.replace(/^v/, "").split(".")[0]) >= 22);
+
+    const override = await runShell(["arg1"], {
+      OPENVIKING_NODE_BIN: join(fakeHome, ".nvm/versions/node/v22.9.0/bin/node"),
+    });
+    assert.equal(override.code, 0, override.err);
+    assert.equal(override.out, "nvm-22.9:arg1");
+
+    await makeFakeNode(join(fakePathBin, "node"), "v22.12.0", "path-22");
+    const fromPath = await runShell(["arg1"]);
+    assert.equal(fromPath.code, 0, fromPath.err);
+    assert.equal(fromPath.out, "path-22:arg1");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 });

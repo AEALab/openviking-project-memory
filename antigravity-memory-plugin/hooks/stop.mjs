@@ -72,6 +72,7 @@ async function runCapture(rawStdin) {
 
     const upstreamRoot = resolveUpstreamPluginRoot();
     const scriptPath = join(upstreamRoot, "scripts", "auto-capture.mjs");
+    const isDetachedWorker = process.env[WORKER_ENV] === "1";
 
     const result = await runUpstreamScript(scriptPath, {
       cwd: workspaceCwd,
@@ -79,13 +80,14 @@ async function runCapture(rawStdin) {
         // Already detached in parent; keep upstream synchronous so tempDir stays
         // alive until upstream finishes reading tempTranscript.
         OPENVIKING_WRITE_PATH_ASYNC: "0",
+        OPENVIKING_CAPTURE_DEADLINE_MS: process.env.OPENVIKING_CAPTURE_DEADLINE_MS ?? (isDetachedWorker ? "48000" : "20000"),
       }),
       stdinPayload: {
         session_id: sessionId,
         transcript_path: tempTranscript,
         cwd: workspaceCwd,
       },
-      timeoutMs: 35000,
+      timeoutMs: isDetachedWorker ? 55000 : 25000,
     });
 
     appendAdapterLog("stop", result.ok ? "done" : "upstream_error", {

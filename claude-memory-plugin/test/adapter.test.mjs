@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -11,6 +11,8 @@ import {
   normalizeClaudeTranscript,
 } from "../lib/transcript-adapter.mjs";
 import {
+  buildMcpUpstreamEnv,
+  buildUpstreamEnv,
   resolveUpstreamPluginRoot,
   runUpstreamScript,
 } from "../lib/adapter-utils.mjs";
@@ -266,6 +268,8 @@ test("SessionStart, UserPromptSubmit, Stop, and PreCompact hooks work end-to-end
     assert.ok(turn2Ctx.includes("127.0.0.1:5432"));
     assert.ok(!turn2Ctx.includes("viking://user/dev/memories/fact.md"), "already-injected Turn 1 URI must be deduplicated");
     assert.ok(!turn2Ctx.includes("User-level persistent data storage"), "root boilerplate URI must be stripped");
+    const turn2SearchReq = requests.filter((r) => r.url === "/api/v1/search/search").at(-1);
+    assert.deepEqual(JSON.parse(turn2SearchReq.body).exclude_uris, ["viking://user/dev/memories/fact.md"]);
 
     // 3. Stop
     await writeFile(transcriptPath, [
@@ -389,5 +393,72 @@ test("claude mcp-proxy.mjs runs upstream proxy in-process without spawning a sec
   } finally {
     server.close();
     await rm(tempHome, { recursive: true, force: true });
+  }
+});
+
+test("claude buildUpstreamEnv and buildMcpUpstreamEnv separate hook and MCP timeouts", () => {
+  const hookEnv = buildUpstreamEnv({});
+  assert.equal(hookEnv.OPENVIKING_HARNESS, "claude_code");
+  assert.equal(hookEnv.OPENVIKING_TIMEOUT_MS, "8000");
+  assert.equal(hookEnv.OPENVIKING_RECALL_TIMEOUT_MS, "12000");
+  assert.equal(hookEnv.OPENVIKING_HEALTH_TIMEOUT_MS, "2000");
+  assert.equal(hookEnv.OPENVIKING_PROFILE_TIMEOUT_MS, "8000");
+  assert.equal(hookEnv.OPENVIKING_MCP_TIMEOUT_MS, "30000");
+  assert.equal(hookEnv.OPENVIKING_MCP_DISCOVERY_TIMEOUT_MS, "5000");
+
+  const mcpEnv = buildMcpUpstreamEnv({});
+  assert.equal(mcpEnv.OPENVIKING_HARNESS, "claude_code");
+  assert.equal(mcpEnv.OPENVIKING_TIMEOUT_MS, undefined);
+  assert.equal(mcpEnv.OPENVIKING_RECALL_TIMEOUT_MS, undefined);
+  assert.equal(mcpEnv.OPENVIKING_MCP_TIMEOUT_MS, "30000");
+  assert.equal(mcpEnv.OPENVIKING_MCP_DISCOVERY_TIMEOUT_MS, "5000");
+});
+
+test("claude runUpstreamScript sends SIGTERM before SIGKILL and run-node.sh prefers Node >= 22", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ov-cc-sigterm-"));
+  const marker = join(dir, "got-sigterm");
+  const script = join(dir, "graceful.mjs");
+  const fakePathBin = join(dir, "bin");
+  try {
+    await writeFile(script, `
+      import { writeFileSync } from "node:fs";
+      process.on("SIGTERM", () => {
+        writeFileSync(${JSON.stringify(marker)}, "sigterm");
+        process.exit(0);
+      });
+      setInterval(() => {}, 1000);
+    `);
+    const res = await runUpstreamScript(script, {
+      cwd: dir,
+      env: process.env,
+      stdinPayload: {},
+      timeoutMs: 1000,
+      killGraceMs: 2000,
+    });
+    assert.equal(res.timedOut, true);
+    assert.equal(await readFile(marker, "utf8"), "sigterm");
+
+    await mkdir(fakePathBin, { recursive: true });
+    const fakeNode = join(fakePathBin, "node");
+    await writeFile(
+      fakeNode,
+      '#!/bin/sh\nif [ "${1:-}" = "-v" ]; then echo "v22.15.0"; exit 0; fi\necho "cc-path-22:$*"\n',
+      { mode: 0o755 },
+    );
+    await chmod(fakeNode, 0o755);
+    const out = await new Promise((resolve, reject) => {
+      const child = spawn("/bin/sh", [join(HOOKS_DIR, "run-node.sh"), "hello"], {
+        env: { PATH: `${fakePathBin}:/bin`, HOME: dir },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let stdout = "";
+      child.stdout.on("data", (c) => { stdout += c.toString("utf8"); });
+      child.on("error", reject);
+      child.on("close", (code) => resolve({ code, out: stdout.trim() }));
+    });
+    assert.equal(out.code, 0);
+    assert.equal(out.out, "cc-path-22:hello");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 });
