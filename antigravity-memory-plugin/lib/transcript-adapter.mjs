@@ -83,6 +83,20 @@ function resolveToolCallArgs(toolCall) {
 
 const ANTIGRAVITY_META_LINE_RE = /^(?:Created At|Completed At|Started At|Updated At|Status|Command Status|Duration):\s*[^\r\n]*$/i;
 const ANTIGRAVITY_TIMESTAMP_LINE_RE = /^(?:Created At|Completed At|Started At|Updated At):\s*\S/i;
+const STEP_OUTPUT_PATH_RE = /(?:^|[\\/])\.system_generated[\\/]steps[\\/]\d+[\\/]output\.txt$/i;
+const READ_FILE_HEADER_RE = /^(?:Showing lines \d+-\d+ of \d+|Partial read \([^)]+\)[^\n]*)\r?\n/;
+const SPILLOVER_READ_SOURCE_RE = /^\s*<openviking-read-source\b[^>]*>\r?\nOpenViking source:\s*/;
+const RETRIEVAL_OMITTED = "[OpenViking retrieved content omitted from memory capture]";
+
+function isRetrievalSpilloverRead(toolName, toolArgs, output) {
+  if (toolName !== "read_file" || typeof output !== "string") return false;
+  const path = typeof toolArgs?.Path === "string"
+    ? toolArgs.Path
+    : (typeof toolArgs?.path === "string" ? toolArgs.path : "");
+  if (!STEP_OUTPUT_PATH_RE.test(path.trim())) return false;
+  const body = output.replace(READ_FILE_HEADER_RE, "");
+  return SPILLOVER_READ_SOURCE_RE.test(body);
+}
 
 function stripAntigravityToolMetadata(text) {
   const raw = String(text || "");
@@ -176,7 +190,7 @@ export function normalizeAntigravityTranscript(rawContent) {
           const callId = `ag-${stepIndex}-${i}`;
           const toolName = resolveToolCallName(tc);
           const toolArgs = resolveToolCallArgs(tc);
-          pendingToolCalls.push({ callId, name: toolName });
+          pendingToolCalls.push({ callId, name: toolName, args: toolArgs });
           rolloutEntries.push({
             type: "response_item",
             payload: {
@@ -195,9 +209,12 @@ export function normalizeAntigravityTranscript(rawContent) {
       const matched = pendingToolCalls.shift();
       const callId = matched?.callId || `ag-generic-${stepIndex}`;
       const toolName = matched?.name || "tool";
-      const output = typeof step.content === "string"
+      const rawOutput = typeof step.content === "string"
         ? stripAntigravityToolMetadata(step.content)
         : (step.content == null ? "" : JSON.stringify(step.content));
+      const output = isRetrievalSpilloverRead(toolName, matched?.args, rawOutput)
+        ? RETRIEVAL_OMITTED
+        : rawOutput;
       rolloutEntries.push({
         type: "response_item",
         payload: {

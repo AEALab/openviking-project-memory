@@ -11,6 +11,7 @@ import {
   normalizeAntigravityTranscript,
   resolveBestTranscriptPath,
 } from "../lib/transcript-adapter.mjs";
+import { extractCaptureTurns } from "../../codex-memory-plugin/scripts/capture-utils.mjs";
 import * as adapterUtils from "../lib/adapter-utils.mjs";
 import {
   buildMcpUpstreamEnv,
@@ -1124,4 +1125,48 @@ test("run-node.sh discovers GUI version-manager Node and prefers newest Node >= 
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("redacts error-prefixed MCP retrievals and step-output spillover reads without touching ordinary source reads", () => {
+  const transcript = [
+    JSON.stringify({ step_index: 0, type: "USER_INPUT", source: "USER_EXPLICIT", content: "check memories" }),
+    JSON.stringify({
+      step_index: 1,
+      type: "PLANNER_RESPONSE",
+      source: "MODEL",
+      content: "",
+      tool_calls: [
+        { name: "call_mcp_tool", args: { ServerName: "openviking-memory", ToolName: "read", Arguments: { uri: "viking://user/u/memories/x.md" } } },
+        { name: "read_file", args: { Path: "/tmp/brain/conv/.system_generated/steps/12/output.txt" } },
+        { name: "read_file", args: { Path: "/tmp/repo/recall-guard.mjs" } },
+      ],
+    }),
+    JSON.stringify({
+      step_index: 2,
+      type: "GENERIC",
+      source: "MODEL",
+      content: "Created At: 2026-12-30T00:00:00Z\nCompleted At: 2026-12-30T00:00:01Z\nEncountered error in step execution: <openviking-read-source name=\"team\">\nOpenViking source: team.\nSECRET TEAM MEMORY\n</openviking-read-source>",
+    }),
+    JSON.stringify({
+      step_index: 3,
+      type: "GENERIC",
+      source: "MODEL",
+      content: "Created At: 2026-12-30T00:00:02Z\nCompleted At: 2026-12-30T00:00:03Z\nShowing lines 1-20 of 20\n<openviking-read-source name=\"team\">\nOpenViking source: team. Use MCP _ov_source=\"team\".\nSPILLOVER TEAM MEMORY\n</openviking-read-source>",
+    }),
+    JSON.stringify({
+      step_index: 4,
+      type: "GENERIC",
+      source: "MODEL",
+      content: "Created At: 2026-12-30T00:00:04Z\nCompleted At: 2026-12-30T00:00:05Z\nShowing lines 1-5 of 5\nconst re = /<openviking-read-source\\b/;\n",
+    }),
+  ].join("\n");
+
+  const entries = normalizeAntigravityTranscript(transcript);
+  const turns = extractCaptureTurns(entries, { captureAssistantTurns: true, captureMaxLength: 24000, captureToolMaxChars: 1000000 });
+  const toolOutputs = turns.flatMap((t) => (t.parts || []).filter((p) => p.type === "tool" && p.tool_output !== undefined).map((p) => ({ name: p.tool_name, output: p.tool_output })));
+
+  assert.equal(toolOutputs.length, 3);
+  assert.equal(toolOutputs[0].output, "[OpenViking retrieved content omitted from memory capture]");
+  assert.equal(toolOutputs[1].output, "[OpenViking retrieved content omitted from memory capture]");
+  assert.match(toolOutputs[2].output, /const re = \/<openviking-read-source/);
 });

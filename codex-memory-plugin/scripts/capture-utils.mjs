@@ -215,7 +215,7 @@ function stripLeadingAntigravityHeaders(text) {
 
 function isRetrievedMemoryOutput(part) {
   if (part.tool_name && !/(?:^|__)(?:find|search|read|list|tree|grep|glob|health)$/.test(part.tool_name)) return false;
-  const sourceBlock = /^\s*<openviking-read-source\b[^>]*>/;
+  const sourceBlock = /^\s*(?:Encountered error in step execution:\s*)?<openviking-read-source\b[^>]*>/;
   const normalizedOutput = typeof part.tool_output === "string"
     ? stripLeadingAntigravityHeaders(part.tool_output)
     : part.tool_output;
