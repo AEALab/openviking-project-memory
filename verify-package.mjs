@@ -47,7 +47,7 @@ export function verifyPackage(directory) {
   assert.equal(catalog.name, "openviking-project");
   const manifest = readJson("codex-memory-plugin/.codex-plugin/plugin.json");
   assert.equal(manifest.name, catalog.plugins[0].name);
-  assert.equal(manifest.version, "0.7.7-project.14");
+  assert.equal(manifest.version, "0.7.7-project.15");
   assert.equal(catalog.plugins[0].source.path, "./codex-memory-plugin");
   const npm = readJson("package.json");
   assert.equal(npm.name, "@haowux/openviking-project-memory");
@@ -74,7 +74,7 @@ export function verifyPackage(directory) {
     "claude-memory-plugin/hooks/run-node.sh"]) requireExecutable(path);
   const agyManifest = readJson(requireFile("antigravity-memory-plugin/plugin.json"));
   assert.equal(agyManifest.name, "openviking-memory");
-  assert.equal(agyManifest.version, "0.7.7-project.14");
+  assert.equal(agyManifest.version, "0.7.7-project.15");
   const agyHooks = readJson(requireFile("antigravity-memory-plugin/hooks.json"))["openviking-memory"];
   const agyHookScripts = { SessionStart: "session-start.mjs", PreInvocation: "pre-invocation.mjs", Stop: "stop.mjs" };
   assert.deepEqual(Object.keys(agyHooks).sort(), Object.keys(agyHookScripts).sort());
@@ -90,7 +90,7 @@ export function verifyPackage(directory) {
   }
   const ccManifest = readJson(requireFile("claude-memory-plugin/.claude-plugin/plugin.json"));
   assert.equal(ccManifest.name, "openviking-memory");
-  assert.equal(ccManifest.version, "0.7.7-project.14");
+  assert.equal(ccManifest.version, "0.7.7-project.15");
   const ccHooks = readJson(requireFile("claude-memory-plugin/hooks/hooks.json")).hooks;
   const ccHookScripts = {
     SessionStart: "session-start.mjs",

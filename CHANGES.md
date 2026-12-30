@@ -26,6 +26,40 @@ Modified/added runtime and test files:
 
 Package metadata and installation documentation are community-specific. Upstream notices are retained; see NOTICE.md.
 
+npm 0.4.5 / plugins 0.7.7-project.15 (2026-12-30):
+Comprehensive reliability, timeout architecture, redaction, and installer
+hardening across Codex, Antigravity / T3 Code, and Claude Code:
+- Fix Antigravity retrieval redaction bypass: strip `Created At`/`Completed At`
+  tool metadata headers, handle `Encountered error in step execution:` prefixes,
+  reset `pendingToolCalls` across turns, and redact all multi-page `read_file`
+  and `run_command` reads of OpenViking `.system_generated/steps/*/output.txt`
+  spillover files.
+- Reclaim abandoned dead-PID (`ESRCH`) and aged corrupt session locks safely
+  with atomic `link` creation and inode-checked `.reclaim` serialization; add
+  `SIGTERM` -> 3s grace -> `SIGKILL` shutdown and internal capture deadlines.
+- Separate MCP tool call timeout (`OPENVIKING_MCP_TIMEOUT_MS=30000`) from hook
+  budgets; unify MCP discovery timeout to `5000` ms with lazy re-discovery on
+  `callTool`; move harness defaults (`timeoutMs=8000`, `recallTimeoutMs=12000`,
+  `profileTimeoutMs=8000`, `recallCompress=false`) into `config.mjs` so
+  `ovcli.conf` `plugin.<harness>` overrides are respected and adapter wrapper
+  kill timers follow the resolved config.
+- Adopt two-stage fast reachability probes (`OPENVIKING_HEALTH_TIMEOUT_MS=2000`)
+  plus relaxed work budgets, per-source atomic cooldown files, isolated
+  `profile` cooldown (never blocking capture), budget-clipped timeout detection,
+  automatic `query_expansion: "off"` downgrade under 7s remaining, `exclude_uris`
+  forwarding, URI-only stub and T3 delegated-wakeup filtering, progressive 413
+  batch halving/compaction, and `</openviking-read-source>` spoofing defense.
+- Fix `install-antigravity` T3 MCP deduplication so sibling MCP servers are
+  preserved and destinations are validated before writes; make global
+  `npm install -g` `--postinstall` succeed cleanly when `codex` CLI is absent;
+  fix `project-config.mjs` symlink `cwd`, subpath trailing slashes, and
+  `OPENVIKING_CREDENTIAL_SOURCE=env`; keep machine paths out of project
+  `.codex/config.toml` and clean legacy paths in `setup-wizard`; fix Windows
+  Claude hook quoting/dedup, GUI version-manager discovery in `run-node.sh`,
+  and `ov-memory-doctor` TOML/routing error handling; include all 20 standalone
+  Codex test suites in `npm test` (358 tests) and enforce entrypoint executable
+  bits in `verify-package.mjs`.
+
 npm 0.4.4 / plugins 0.7.7-project.14 (2026-12-18):
 Eliminate multi-second hook and MCP stalls when one OpenViking library is
 unreachable (packet drop / VPN offline):

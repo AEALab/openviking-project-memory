@@ -2,7 +2,7 @@
 
 面向 **Codex**、**Claude Code**、**Antigravity** 与 **T3 Code** 的社区扩展记忆插件（npm 包名 `@haowux/openviking-project-memory`），基于官方 OpenViking Codex memory plugin `0.7.7` 增强构建。
 
-> **说明**：本包为社区维护的独立扩展版（当前源码版本 `0.4.4`，三端插件版本 `0.7.7-project.14`），非官方发布版。包内不含任何真实 API Key、个人路径、内网地址或记忆数据，也不会自动部署 OpenViking 服务端。
+> **说明**：本包为社区维护的独立扩展版（当前源码版本 `0.4.5`，三端插件版本 `0.7.7-project.15`），非官方发布版。包内不含任何真实 API Key、个人路径、内网地址或记忆数据，也不会自动部署 OpenViking 服务端。
 
 ## 核心特性
 
