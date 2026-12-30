@@ -777,20 +777,27 @@ test("loadConfig reads strictly from passed env, supports harness settings/User-
     assert.equal(claudeCfg.profileTimeoutMs, 6500);
     assert.match(claudeCfg.userAgent, /^openviking-memory-claude-code\//);
 
-    // Antigravity falls back to plugin.codex when plugin.antigravity is absent.
     const agyFallback = loadConfig({ ...customEnv, OPENVIKING_HARNESS: "antigravity" });
     assert.equal(agyFallback.recallLimit, 11);
     assert.equal(agyFallback.authMode, "trusted");
+    assert.equal(agyFallback.timeoutMs, 8000);
+    assert.equal(agyFallback.recallTimeoutMs, 12000);
+    assert.equal(agyFallback.recallCompress, false);
     assert.match(agyFallback.userAgent, /^openviking-memory-antigravity\//);
 
-    // When plugin.antigravity is present, it takes precedence.
     await writeFile(cliPath, JSON.stringify({
       url: "https://example.test",
       api_key: "key-1",
-      plugin: { codex: { recallLimit: 11 }, antigravity: { recallLimit: 4 } },
+      plugin: {
+        codex: { recallLimit: 11 },
+        antigravity: { recallLimit: 4, timeoutMs: 20000, recallTimeoutMs: 30000, recallCompress: true },
+      },
     }));
     const agyExplicit = loadConfig(customEnv, { harness: "antigravity" });
     assert.equal(agyExplicit.recallLimit, 4);
+    assert.equal(agyExplicit.timeoutMs, 20000);
+    assert.equal(agyExplicit.recallTimeoutMs, 30000);
+    assert.equal(agyExplicit.recallCompress, true);
   } finally {
     if (prevTimeout === undefined) delete process.env.OPENVIKING_TIMEOUT_MS;
     else process.env.OPENVIKING_TIMEOUT_MS = prevTimeout;
@@ -842,7 +849,6 @@ test("auto-recall disables query_expansion when remaining budget < 7s, forwards 
         OPENVIKING_URL: baseUrl,
       };
 
-      // Tight budget (< 7000ms remaining) forces query_expansion: "off"
       const tight = await runAutoRecall(
         { prompt: "Check configuration details", session_id: "codex:tight" },
         {
@@ -858,7 +864,6 @@ test("auto-recall disables query_expansion when remaining budget < 7s, forwards 
       assert.deepEqual(requests[0].exclude_uris, ["viking://user/dev/memories/seen.md"]);
       assert.ok(!tightCtx.includes("<openviking-read-source"), "single-library output must escape read-source tags");
 
-      // Relaxed budget (>= 7000ms remaining) does not force query_expansion off, and URI-only stub is dropped
       const relaxed = await runAutoRecall(
         { prompt: "Check configuration details", session_id: "codex:relaxed" },
         {

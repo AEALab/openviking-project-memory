@@ -142,9 +142,14 @@ export function loadConfig(env = process.env, options = {}) {
   );
   const recallPeerScope = recallPeerScopeRaw === "actor" ? "actor" : "all";
 
+  const isAdapterHarness = harness === "antigravity" || harness === HARNESS_KEYS.claudeCode;
+  const defaultTimeoutMs = isAdapterHarness ? 8000 : 15000;
+  const defaultRecallTimeoutMs = isAdapterHarness ? 12000 : 120000;
+  const defaultRecallCompress = !isAdapterHarness;
+
   const timeoutMs = Math.max(1000, Math.floor(num(
     env.OPENVIKING_TIMEOUT_MS,
-    num(cx.timeoutMs, 15000),
+    num(cx.timeoutMs, defaultTimeoutMs),
   )));
   const mcpTimeoutMs = Math.max(1000, Math.floor(num(
     env.OPENVIKING_MCP_TIMEOUT_MS,
@@ -160,7 +165,7 @@ export function loadConfig(env = process.env, options = {}) {
   )));
   const recallTimeoutMs = Math.max(1000, Math.floor(num(
     env.OPENVIKING_RECALL_TIMEOUT_MS,
-    num(cx.recallTimeoutMs, 120000),
+    num(cx.recallTimeoutMs, defaultRecallTimeoutMs),
   )));
   const defaultRecallCompressTimeoutMs = Math.max(1000, recallTimeoutMs - 10000);
   const recallCompressTimeoutMs = Math.max(1000, Math.floor(num(
@@ -225,7 +230,7 @@ export function loadConfig(env = process.env, options = {}) {
     ))),
     logRankingDetails: envBool(env, "OPENVIKING_LOG_RANKING_DETAILS") ?? (cx.logRankingDetails === true),
     recallPeerScope,
-    recallCompress: envBool(env, "OPENVIKING_RECALL_COMPRESS") ?? configBool(cx.recallCompress, true),
+    recallCompress: envBool(env, "OPENVIKING_RECALL_COMPRESS") ?? configBool(cx.recallCompress, defaultRecallCompress),
     recallCompressModel,
     recallCompressBaseUrl,
     recallCompressThinking,

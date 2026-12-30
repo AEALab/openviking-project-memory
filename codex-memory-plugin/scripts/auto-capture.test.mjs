@@ -496,9 +496,38 @@ test("sendSessionMessages splits batches on HTTP 413 and compacts single oversiz
   assert.equal(received.length, 4);
   assert.equal(cursorSteps.reduce((a, b) => a + b, 0), 4);
   assert.match(received[2].parts[0].tool_output, /\[truncated due to payload size limit\]$/);
+
+  const manyPartsReceived = [];
+  const ONE_MB = 1_000_000;
+  const multiPartResult = await sendSessionMessages(
+    async (_path, init) => {
+      if (Buffer.byteLength(init.body, "utf8") > ONE_MB) {
+        return { ok: false, status: 413, error: { message: "Payload Too Large" } };
+      }
+      manyPartsReceived.push(...JSON.parse(init.body).messages);
+      return { ok: true, status: 200, result: { ok: true } };
+    },
+    "sess-413-many-parts",
+    [
+      {
+        role: "assistant",
+        parts: Array.from({ length: 80 }, (_, idx) => ({
+          type: "tool",
+          tool_name: `tool_${idx}`,
+          tool_output: "y".repeat(20_000),
+        })),
+      },
+      { role: "user", content: "follow-up after giant turn" },
+    ],
+  );
+  assert.equal(multiPartResult.sent, 2);
+  assert.equal(multiPartResult.failed, 0);
+  assert.equal(manyPartsReceived.length, 2);
+  assert.equal(manyPartsReceived[1].content, "follow-up after giant turn");
 });
 
-test("auto-capture uses fast health timeout, marks health cooldown, and respects capture deadline", async () => {
+test("auto-capture bounds health probe by capture deadline and is not blocked by recall health cooldown", async () => {
+  const { markSourceCooldown } = await import("./read-routing.mjs");
   const stateDir = await mkdtemp(join(tmpdir(), "ov-auto-capture-health-"));
   const transcriptPath = join(stateDir, "transcript.jsonl");
   let healthCalls = 0;
@@ -512,12 +541,12 @@ test("auto-capture uses fast health timeout, marks health cooldown, and respects
       const url = new URL(req.url, "http://127.0.0.1");
       if (url.pathname === "/health") {
         healthCalls += 1;
-        // Stall intentionally
         return;
       }
       res.writeHead(404);
       res.end();
     }, async (baseUrl) => {
+      markSourceCooldown(baseUrl, { scope: "health", stateDir, cooldownMs: 60_000 });
       const env = {
         OPENVIKING_AUTO_CAPTURE: "1",
         OPENVIKING_CODEX_STATE_DIR: stateDir,
@@ -533,15 +562,8 @@ test("auto-capture uses fast health timeout, marks health cooldown, and respects
       const t0 = Date.now();
       await runAutoCapture({ session_id: "cap-health", transcript_path: transcriptPath }, env);
       const firstElapsed = Date.now() - t0;
-      assert.equal(healthCalls, 1);
-      assert.ok(firstElapsed < 3000, `expected fast health cutoff instead of 15s captureTimeoutMs, took ${firstElapsed}ms`);
-
-      // Lock must be released and second run must skip via health cooldown without probing /health again.
-      const t1 = Date.now();
-      await runAutoCapture({ session_id: "cap-health", transcript_path: transcriptPath }, env);
-      const secondElapsed = Date.now() - t1;
-      assert.equal(healthCalls, 1, "second capture must skip /health during cooldown");
-      assert.ok(secondElapsed < 1000, `expected cooldown skip to be instant, took ${secondElapsed}ms`);
+      assert.equal(healthCalls, 1, "capture must still probe /health even if recall set health cooldown");
+      assert.ok(firstElapsed < 3000, `expected bounded health cutoff instead of 15s captureTimeoutMs, took ${firstElapsed}ms`);
     });
   } finally {
     await rm(stateDir, { recursive: true, force: true });

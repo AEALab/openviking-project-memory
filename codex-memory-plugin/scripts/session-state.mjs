@@ -168,6 +168,95 @@ export async function listStates(cfg = resolveOpenVikingCredentials()) {
 }
 
 const MAX_STALE_RECLAIM_ATTEMPTS = 5;
+const STALE_CORRUPT_LOCK_AGE_MS = 5000;
+const STALE_RECLAIM_GUARD_AGE_MS = 10000;
+
+async function tryCreateLockAtomic(path) {
+  const tmp = `${path}.tmp-${process.pid}-${randomUUID()}`;
+  try {
+    await writeFile(tmp, JSON.stringify({ pid: process.pid }), { mode: 0o600, flag: "wx" });
+    const owned = await stat(tmp);
+    await link(tmp, path);
+    return owned;
+  } finally {
+    await rm(tmp, { force: true }).catch(() => {});
+  }
+}
+
+async function inspectLockOwner(path, now = Date.now()) {
+  let lockStat;
+  try {
+    lockStat = await stat(path);
+  } catch (error) {
+    if (error.code === "ENOENT") return { missing: true, abandoned: false, stat: null };
+    throw error;
+  }
+  let raw;
+  try {
+    raw = await readFile(path, "utf8");
+  } catch (error) {
+    if (error.code === "ENOENT") return { missing: true, abandoned: false, stat: null };
+    throw error;
+  }
+  try {
+    const owner = JSON.parse(raw);
+    if (Number.isInteger(owner?.pid) && owner.pid > 0) {
+      try {
+        process.kill(owner.pid, 0);
+        return { missing: false, abandoned: false, stat: lockStat };
+      } catch (probe) {
+        return { missing: false, abandoned: probe.code === "ESRCH", stat: lockStat };
+      }
+    }
+  } catch {
+    if (now - lockStat.mtimeMs >= STALE_CORRUPT_LOCK_AGE_MS) {
+      return { missing: false, abandoned: true, stat: lockStat };
+    }
+    return { missing: false, abandoned: false, stat: lockStat };
+  }
+  if (now - lockStat.mtimeMs >= STALE_CORRUPT_LOCK_AGE_MS) {
+    return { missing: false, abandoned: true, stat: lockStat };
+  }
+  return { missing: false, abandoned: false, stat: lockStat };
+}
+
+async function reclaimStaleLock(path, expectedStat) {
+  const reclaimPath = `${path}.reclaim`;
+  let guardHandle = null;
+  try {
+    guardHandle = await open(reclaimPath, "wx", 0o600);
+    await guardHandle.writeFile(JSON.stringify({ pid: process.pid }));
+  } catch (error) {
+    if (error.code !== "EEXIST") return false;
+    try {
+      const guardStat = await stat(reclaimPath);
+      if (Date.now() - guardStat.mtimeMs >= STALE_RECLAIM_GUARD_AGE_MS) {
+        await rm(reclaimPath, { force: true }).catch(() => {});
+      }
+    } catch {
+      return false;
+    }
+    return false;
+  }
+  try {
+    const verified = await inspectLockOwner(path, Date.now());
+    if (
+      !verified.missing
+      && verified.abandoned
+      && verified.stat
+      && expectedStat
+      && verified.stat.ino === expectedStat.ino
+      && verified.stat.dev === expectedStat.dev
+    ) {
+      await rm(path, { force: true });
+      return true;
+    }
+    return verified.missing;
+  } finally {
+    await guardHandle.close().catch(() => {});
+    await rm(reclaimPath, { force: true }).catch(() => {});
+  }
+}
 
 export async function withSessionLock(id, cfg, action, options = {}) {
   assertSessionRoute(id, cfg);
@@ -179,54 +268,25 @@ export async function withSessionLock(id, cfg, action, options = {}) {
   const deadline = Number.isFinite(explicitDeadline) && explicitDeadline > 0
     ? Math.min(defaultDeadline, explicitDeadline)
     : defaultDeadline;
-  let handle;
+  let ownedStat = null;
   let reclaimAttempts = 0;
-  while (!handle) {
+  while (!ownedStat) {
     try {
-      handle = await open(path, "wx", 0o600);
-      await handle.writeFile(JSON.stringify({ pid: process.pid }));
+      ownedStat = await tryCreateLockAtomic(path);
     } catch (error) {
-      if (handle) { await handle.close(); await rm(path, { force: true }); throw error; }
       if (error.code !== "EEXIST") throw error;
-      let abandoned = false;
-      let beforeStat = null;
-      try {
-        beforeStat = await stat(path);
-        const owner = JSON.parse(await readFile(path, "utf8"));
-        if (Number.isInteger(owner.pid) && owner.pid > 0) {
-          try { process.kill(owner.pid, 0); }
-          catch (probe) { abandoned = probe.code === "ESRCH"; }
-        }
-      } catch { /* The owner may still be writing its PID or already released the lock. */ }
-      if (abandoned && reclaimAttempts < MAX_STALE_RECLAIM_ATTEMPTS) {
+      const status = await inspectLockOwner(path, Date.now());
+      if (status.missing) continue;
+      if (status.abandoned && reclaimAttempts < MAX_STALE_RECLAIM_ATTEMPTS) {
         reclaimAttempts += 1;
-        const stalePath = `${path}.stale-${process.pid}-${randomUUID()}`;
-        let renamed = false;
-        try {
-          await rename(path, stalePath);
-          renamed = true;
-        } catch (renameErr) {
-          if (renameErr.code === "ENOENT") continue;
-        }
-        if (renamed) {
-          let racedLiveLock = false;
-          try {
-            const afterStat = await stat(stalePath);
-            if (beforeStat && (afterStat.ino !== beforeStat.ino || afterStat.dev !== beforeStat.dev)) {
-              racedLiveLock = true;
-              await link(stalePath, path).catch(() => {});
-            }
-          } finally {
-            await rm(stalePath, { force: true }).catch(() => {});
-          }
-          if (!racedLiveLock) continue;
-          if (Date.now() < deadline) {
-            await delay(Math.min(25, Math.max(1, deadline - Date.now())));
-            continue;
-          }
+        const reclaimed = await reclaimStaleLock(path, status.stat);
+        if (reclaimed) continue;
+        if (Date.now() < deadline) {
+          await delay(Math.min(25, Math.max(1, deadline - Date.now())));
+          continue;
         }
       }
-      if (abandoned || Date.now() >= deadline) {
+      if (status.abandoned || Date.now() >= deadline) {
         const failure = new Error("OpenViking session lock is busy or abandoned; retry, or verify the lock PID before removing " + path);
         failure.code = "OV_SESSION_LOCKED";
         throw failure;
@@ -238,11 +298,9 @@ export async function withSessionLock(id, cfg, action, options = {}) {
     assertSessionRoute(id, cfg);
     return await action();
   } finally {
-    const owned = await handle.stat();
-    await handle.close();
     try {
       const current = await stat(path);
-      if (current.ino === owned.ino && current.dev === owned.dev) await rm(path);
+      if (current.ino === ownedStat.ino && current.dev === ownedStat.dev) await rm(path);
     } catch (error) { if (error.code !== "ENOENT") throw error; }
   }
 }

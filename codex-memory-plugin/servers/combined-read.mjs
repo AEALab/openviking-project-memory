@@ -174,7 +174,6 @@ export async function createCombinedReadProxy({
           if (error?.timedOut && timeoutCooldownMs > 0) {
             discoveryRetryAfter.set(source, Date.now() + timeoutCooldownMs);
           }
-          /* retry unavailable inventories on the next tools/list or tool call (after cooldown if timed out) */
         }
       })().finally(() => { sourceRefreshes.delete(source); });
       sourceRefreshes.set(source, task);

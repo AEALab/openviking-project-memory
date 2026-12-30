@@ -341,10 +341,10 @@ export async function runSetupWizard({
       const enabled = selected !== "5" && (selected !== "3" || all);
       if (selected === "3") {
         if (existingCodexFile.after !== null) {
-          put(path, mergeProjectCodexConfig(config, { enabled: undefined }), stringify);
+          put(path, mergeProjectCodexConfig(config, { enabled: undefined, stateHome: state }), stringify);
         }
       } else {
-        put(path, mergeProjectCodexConfig(config, { enabled }), stringify);
+        put(path, mergeProjectCodexConfig(config, { enabled, stateHome: state }), stringify);
       }
       if (selected === "5") {
         projectPlans.set(project, { enabled: false, text: "关闭记忆；保留已保存连接" });

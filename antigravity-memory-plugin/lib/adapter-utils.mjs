@@ -62,15 +62,6 @@ export function buildUpstreamEnv(env = process.env, extra = {}) {
     OPENVIKING_CODEX_STATE_DIR: getAntigravityStateDir(env),
     OPENVIKING_DEBUG_LOG: getAntigravityLogPath(env),
     OPENVIKING_HARNESS: env.OPENVIKING_HARNESS ?? "antigravity",
-    // Default off on Antigravity so single-library recall does not spawn `codex exec`
-    // unless the user explicitly enables it with OPENVIKING_RECALL_COMPRESS=1.
-    OPENVIKING_RECALL_COMPRESS: env.OPENVIKING_RECALL_COMPRESS ?? "0",
-    OPENVIKING_TIMEOUT_MS: env.OPENVIKING_TIMEOUT_MS ?? "8000",
-    OPENVIKING_RECALL_TIMEOUT_MS: env.OPENVIKING_RECALL_TIMEOUT_MS ?? "12000",
-    OPENVIKING_HEALTH_TIMEOUT_MS: env.OPENVIKING_HEALTH_TIMEOUT_MS ?? "2000",
-    OPENVIKING_PROFILE_TIMEOUT_MS: env.OPENVIKING_PROFILE_TIMEOUT_MS ?? "8000",
-    OPENVIKING_MCP_TIMEOUT_MS: env.OPENVIKING_MCP_TIMEOUT_MS ?? "30000",
-    OPENVIKING_MCP_DISCOVERY_TIMEOUT_MS: env.OPENVIKING_MCP_DISCOVERY_TIMEOUT_MS ?? "5000",
     ...extra,
   };
 }
@@ -81,8 +72,6 @@ export function buildMcpUpstreamEnv(env = process.env, extra = {}) {
     OPENVIKING_CODEX_STATE_DIR: getAntigravityStateDir(env),
     OPENVIKING_DEBUG_LOG: getAntigravityLogPath(env),
     OPENVIKING_HARNESS: env.OPENVIKING_HARNESS ?? "antigravity",
-    OPENVIKING_MCP_TIMEOUT_MS: env.OPENVIKING_MCP_TIMEOUT_MS ?? "30000",
-    OPENVIKING_MCP_DISCOVERY_TIMEOUT_MS: env.OPENVIKING_MCP_DISCOVERY_TIMEOUT_MS ?? "5000",
     ...extra,
   };
 }
@@ -189,7 +178,7 @@ export function runUpstreamScript(scriptPath, { cwd, env, stdinPayload, timeoutM
       killTimer = setTimeout(() => {
         try {
           child.kill("SIGKILL");
-        } catch { /* ignore */ }
+        } catch {}
         finish({ ok: false, timedOut: true, code: null, stdout, stderr, json: null });
       }, Math.max(50, killGraceMs));
     }, Math.max(1000, timeoutMs));

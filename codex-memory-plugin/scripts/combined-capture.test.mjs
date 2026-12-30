@@ -107,7 +107,6 @@ test("read tools redact retrieval outputs even when prefixed by Antigravity time
     assert.match(turns[1].parts[0].tool_output, /omitted/);
   }
 
-  // Ordinary non-retrieval tools must still keep timestamp-prefixed output verbatim.
   const shellTurns = extractCaptureTurns([
     { payload: { type: "function_call", call_id: "ag-2", name: "run_command", arguments: "{}" } },
     { payload: { type: "function_call_output", call_id: "ag-2", output: prefixedSource } },

@@ -330,3 +330,32 @@ test("an explicit state-directory override keeps legacy cursors at the override 
   await clearState("override", equivalent);
   await assert.rejects(readFile(join(path, "override.json")), { code: "ENOENT" });
 });
+
+test("withSessionLock serializes concurrent stale-lock reclaimers and reclaims old empty locks", async (t) => {
+  const path = await fixture(t);
+  const { utimes } = await import("node:fs/promises");
+  const lockPath = join(path, "contended.lock");
+  await writeFile(lockPath, JSON.stringify({ pid: 999999 }));
+  let active = 0;
+  let maxActive = 0;
+  const completed = [];
+  await Promise.all([1, 2, 3, 4].map((n) => withSessionLock("contended", { ...local, captureTimeoutMs: 5000 }, async () => {
+    active += 1;
+    if (active > maxActive) maxActive = active;
+    await delay(25);
+    completed.push(n);
+    active -= 1;
+  })));
+  assert.equal(maxActive, 1, "at most one contender may hold the lock at any time");
+  assert.equal(completed.length, 4);
+
+  const emptyLockPath = join(path, "empty-stale.lock");
+  await writeFile(emptyLockPath, "");
+  const tenSecondsAgo = new Date(Date.now() - 10_000);
+  await utimes(emptyLockPath, tenSecondsAgo, tenSecondsAgo);
+  let ran = false;
+  await withSessionLock("empty-stale", { ...local, captureTimeoutMs: 2000 }, async () => {
+    ran = true;
+  });
+  assert.equal(ran, true);
+});

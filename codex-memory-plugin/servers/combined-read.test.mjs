@@ -472,7 +472,6 @@ test("tools/call lazily re-discovers a temporarily unavailable source without wa
     [["local", true], ["team", false]],
   );
 
-  // Team comes back online; next tools/call self-heals directly without tools/list.
   h.unavailable.delete("team");
   const recovered = await h.call("read", { uri: URI });
   assert.equal(recovered.isError, false);

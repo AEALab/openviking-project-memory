@@ -129,7 +129,6 @@ test("quotes Windows paths without doubling backslashes and deduplicates hooks i
     hooks: {
       SessionStart: [
         { hooks: [{ type: "command", command: "echo user-hook", timeout: 10 }] },
-        // Legacy broken entry from an older Windows install that doubled backslashes.
         {
           matcher: "startup|clear|resume",
           hooks: [{

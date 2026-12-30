@@ -396,22 +396,51 @@ test("claude mcp-proxy.mjs runs upstream proxy in-process without spawning a sec
   }
 });
 
-test("claude buildUpstreamEnv and buildMcpUpstreamEnv separate hook and MCP timeouts", () => {
-  const hookEnv = buildUpstreamEnv({});
-  assert.equal(hookEnv.OPENVIKING_HARNESS, "claude_code");
-  assert.equal(hookEnv.OPENVIKING_TIMEOUT_MS, "8000");
-  assert.equal(hookEnv.OPENVIKING_RECALL_TIMEOUT_MS, "12000");
-  assert.equal(hookEnv.OPENVIKING_HEALTH_TIMEOUT_MS, "2000");
-  assert.equal(hookEnv.OPENVIKING_PROFILE_TIMEOUT_MS, "8000");
-  assert.equal(hookEnv.OPENVIKING_MCP_TIMEOUT_MS, "30000");
-  assert.equal(hookEnv.OPENVIKING_MCP_DISCOVERY_TIMEOUT_MS, "5000");
+test("claude buildUpstreamEnv and buildMcpUpstreamEnv preserve ovcli.conf overrides while applying harness defaults", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ov-cc-env-defaults-"));
+  const cliPath = join(dir, "ovcli.conf");
+  try {
+    await writeFile(cliPath, JSON.stringify({
+      url: "https://example.test",
+      api_key: "key-1",
+      plugin: {
+        claude_code: { timeoutMs: 22000, recallTimeoutMs: 32000, recallLimit: 4 },
+      },
+    }));
+    const upstreamRoot = resolveUpstreamPluginRoot();
+    const { loadConfig } = await import(pathToFileURL(join(upstreamRoot, "scripts", "config.mjs")).href);
 
-  const mcpEnv = buildMcpUpstreamEnv({});
-  assert.equal(mcpEnv.OPENVIKING_HARNESS, "claude_code");
-  assert.equal(mcpEnv.OPENVIKING_TIMEOUT_MS, undefined);
-  assert.equal(mcpEnv.OPENVIKING_RECALL_TIMEOUT_MS, undefined);
-  assert.equal(mcpEnv.OPENVIKING_MCP_TIMEOUT_MS, "30000");
-  assert.equal(mcpEnv.OPENVIKING_MCP_DISCOVERY_TIMEOUT_MS, "5000");
+    const baseEnv = buildUpstreamEnv({
+      OPENVIKING_CLI_CONFIG_FILE: join(dir, "missing.conf"),
+      OPENVIKING_CONFIG_FILE: join(dir, "missing-ov.conf"),
+      OPENVIKING_URL: "https://example.test",
+      OPENVIKING_CREDENTIAL_SOURCE: "env",
+    });
+    assert.equal(baseEnv.OPENVIKING_HARNESS, "claude_code");
+    assert.equal(baseEnv.OPENVIKING_TIMEOUT_MS, undefined);
+    const defaultsCfg = loadConfig(baseEnv);
+    assert.equal(defaultsCfg.timeoutMs, 8000);
+    assert.equal(defaultsCfg.recallTimeoutMs, 12000);
+    assert.equal(defaultsCfg.profileTimeoutMs, 8000);
+    assert.equal(defaultsCfg.mcpTimeoutMs, 30000);
+    assert.equal(defaultsCfg.recallCompress, false);
+
+    const configuredCfg = loadConfig(buildUpstreamEnv({
+      OPENVIKING_CLI_CONFIG_FILE: cliPath,
+      OPENVIKING_CONFIG_FILE: join(dir, "missing-ov.conf"),
+      OPENVIKING_CREDENTIAL_SOURCE: "cli",
+    }));
+    assert.equal(configuredCfg.timeoutMs, 22000);
+    assert.equal(configuredCfg.recallTimeoutMs, 32000);
+    assert.equal(configuredCfg.recallLimit, 4);
+
+    const mcpEnv = buildMcpUpstreamEnv({});
+    assert.equal(mcpEnv.OPENVIKING_HARNESS, "claude_code");
+    assert.equal(mcpEnv.OPENVIKING_TIMEOUT_MS, undefined);
+    assert.equal(mcpEnv.OPENVIKING_RECALL_TIMEOUT_MS, undefined);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("claude runUpstreamScript sends SIGTERM before SIGKILL and run-node.sh prefers Node >= 22", async () => {

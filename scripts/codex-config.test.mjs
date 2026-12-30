@@ -275,6 +275,32 @@ test("mergeProjectCodexConfig writes only project toggles without machine-specif
   assert.equal(Object.hasOwn(cleared.mcp_servers["openviking-memory"], "enabled"), false);
   assert.equal(cleared.plugins[PLUGIN_ID].mcp_servers["openviking-memory"].enabled, false);
   assert.deepEqual(mergeProjectCodexConfig(cleared, { enabled: undefined }), cleared);
+
+  const legacyStamped = {
+    model: "keep-me",
+    features: { hooks: true, plugin_hooks: true },
+    plugins: {
+      [PLUGIN_ID]: { enabled: true, mcp_servers: { "openviking-memory": { enabled: false } } },
+    },
+    mcp_servers: {
+      "openviking-memory": {
+        enabled: true,
+        command: "/old/node/v20/bin/node",
+        args: ["/old/pkg/codex-memory-plugin/servers/mcp-proxy.mjs"],
+        startup_timeout_sec: 30,
+      },
+    },
+    sandbox_workspace_write: {
+      writable_roots: ["/custom/keep", "/Users/dev/.openviking/codex-plugin-state", "/Users/dev/.openviking/logs"],
+    },
+  };
+  const repaired = mergeProjectCodexConfig(legacyStamped, { enabled: true, stateHome: "/Users/dev/.openviking" });
+  assert.equal(repaired.model, "keep-me");
+  assert.equal(Object.hasOwn(repaired, "features"), false);
+  assert.equal(Object.hasOwn(repaired.mcp_servers["openviking-memory"], "command"), false);
+  assert.equal(Object.hasOwn(repaired.mcp_servers["openviking-memory"], "args"), false);
+  assert.equal(Object.hasOwn(repaired.mcp_servers["openviking-memory"], "startup_timeout_sec"), false);
+  assert.deepEqual(repaired.sandbox_workspace_write.writable_roots, ["/custom/keep"]);
 });
 
 test("mergeProjectCodexConfig rejects invalid tables and non-boolean enabled values", () => {

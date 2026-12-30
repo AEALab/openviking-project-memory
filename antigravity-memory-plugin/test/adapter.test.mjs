@@ -801,14 +801,12 @@ test("normalizeAntigravityTranscript strips metadata headers and prevents pendin
       type: "USER_INPUT",
       content: "<USER_REQUEST><user_request>First turn request</user_request></USER_REQUEST>",
     }),
-    // Planner emits a tool call that produces NO MODEL|GENERIC step (e.g. non-generic native step).
     JSON.stringify({
       step_index: 1,
       source: "MODEL",
       type: "PLANNER_RESPONSE",
       tool_calls: [{ name: "view_file", args: { path: "README.md" } }],
     }),
-    // New PLANNER_RESPONSE with tool_calls must clear unmatched prior pending tool calls.
     JSON.stringify({
       step_index: 2,
       source: "MODEL",
@@ -830,7 +828,6 @@ test("normalizeAntigravityTranscript strips metadata headers and prevents pendin
       type: "GENERIC",
       content: "Status: 200 OK\nContent-Type: text/plain\nhello world",
     }),
-    // Unmatched tool call at end of Turn 1 must be cleared when Turn 2 USER_INPUT arrives.
     JSON.stringify({
       step_index: 5,
       source: "MODEL",
@@ -877,31 +874,61 @@ test("normalizeAntigravityTranscript strips metadata headers and prevents pendin
   assert.ok(serialized.includes("Status: 200 OK"), "normal output without timestamp headers must stay intact");
 });
 
-test("buildUpstreamEnv and buildMcpUpstreamEnv separate hook and MCP timeouts and remove dead recall helpers", () => {
+test("buildUpstreamEnv and buildMcpUpstreamEnv preserve ovcli.conf overrides while applying harness defaults", async () => {
   assert.equal("isDuplicateRecallPrompt" in adapterUtils, false);
   assert.equal("recordRecallPrompt" in adapterUtils, false);
 
-  const hookEnv = buildUpstreamEnv({});
-  assert.equal(hookEnv.OPENVIKING_HARNESS, "antigravity");
-  assert.equal(hookEnv.OPENVIKING_TIMEOUT_MS, "8000");
-  assert.equal(hookEnv.OPENVIKING_RECALL_TIMEOUT_MS, "12000");
-  assert.equal(hookEnv.OPENVIKING_HEALTH_TIMEOUT_MS, "2000");
-  assert.equal(hookEnv.OPENVIKING_PROFILE_TIMEOUT_MS, "8000");
-  assert.equal(hookEnv.OPENVIKING_MCP_TIMEOUT_MS, "30000");
-  assert.equal(hookEnv.OPENVIKING_MCP_DISCOVERY_TIMEOUT_MS, "5000");
+  const dir = await mkdtemp(join(tmpdir(), "ov-agy-env-defaults-"));
+  const cliPath = join(dir, "ovcli.conf");
+  try {
+    await writeFile(cliPath, JSON.stringify({
+      url: "https://example.test",
+      api_key: "key-1",
+      plugin: {
+        antigravity: { timeoutMs: 20000, recallTimeoutMs: 30000, recallLimit: 3 },
+      },
+    }));
+    const upstreamRoot = resolveUpstreamPluginRoot();
+    const { loadConfig } = await import(pathToFileURL(join(upstreamRoot, "scripts", "config.mjs")).href);
 
-  const mcpEnv = buildMcpUpstreamEnv({});
-  assert.equal(mcpEnv.OPENVIKING_HARNESS, "antigravity");
-  assert.equal(mcpEnv.OPENVIKING_TIMEOUT_MS, undefined);
-  assert.equal(mcpEnv.OPENVIKING_RECALL_TIMEOUT_MS, undefined);
-  assert.equal(mcpEnv.OPENVIKING_MCP_TIMEOUT_MS, "30000");
-  assert.equal(mcpEnv.OPENVIKING_MCP_DISCOVERY_TIMEOUT_MS, "5000");
+    const baseEnv = buildUpstreamEnv({
+      OPENVIKING_CLI_CONFIG_FILE: join(dir, "missing.conf"),
+      OPENVIKING_CONFIG_FILE: join(dir, "missing-ov.conf"),
+      OPENVIKING_URL: "https://example.test",
+      OPENVIKING_CREDENTIAL_SOURCE: "env",
+    });
+    assert.equal(baseEnv.OPENVIKING_HARNESS, "antigravity");
+    assert.equal(baseEnv.OPENVIKING_TIMEOUT_MS, undefined);
+    const defaultsCfg = loadConfig(baseEnv);
+    assert.equal(defaultsCfg.timeoutMs, 8000);
+    assert.equal(defaultsCfg.recallTimeoutMs, 12000);
+    assert.equal(defaultsCfg.profileTimeoutMs, 8000);
+    assert.equal(defaultsCfg.mcpTimeoutMs, 30000);
+    assert.equal(defaultsCfg.recallCompress, false);
+
+    const configuredEnv = buildUpstreamEnv({
+      OPENVIKING_CLI_CONFIG_FILE: cliPath,
+      OPENVIKING_CONFIG_FILE: join(dir, "missing-ov.conf"),
+      OPENVIKING_CREDENTIAL_SOURCE: "cli",
+    });
+    const configuredCfg = loadConfig(configuredEnv);
+    assert.equal(configuredCfg.timeoutMs, 20000);
+    assert.equal(configuredCfg.recallTimeoutMs, 30000);
+    assert.equal(configuredCfg.recallLimit, 3);
+
+    const mcpEnv = buildMcpUpstreamEnv({});
+    assert.equal(mcpEnv.OPENVIKING_HARNESS, "antigravity");
+    assert.equal(mcpEnv.OPENVIKING_TIMEOUT_MS, undefined);
+    assert.equal(mcpEnv.OPENVIKING_RECALL_TIMEOUT_MS, undefined);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("Antigravity SessionStart skips 1-active heuristic commit so subagent spawns do not prematurely commit parent", async () => {
   const committed = [];
   const server = createServer(async (req, res) => {
-    for await (const _chunk of req) { /* drain */ }
+    for await (const _chunk of req) {}
     res.setHeader("Content-Type", "application/json");
     if (req.url === "/health") {
       res.end(JSON.stringify({ status: "ok" }));
@@ -1012,20 +1039,17 @@ More detail: use the OpenViking MCP read/search tools with the cited viking:// U
     await writeFile(old1, JSON.stringify({ lastPromptHash: "1" }) + "\n");
     await utimes(old1, fortyDaysAgo, fortyDaysAgo);
 
-    // First save prunes old-1 and records .last-prune
     saveRecallSessionState(stateDir, "s1", { lastPromptHash: "a", recalledOnce: true, seenUris: [] }, { now });
     const { existsSync } = await import("node:fs");
     assert.equal(existsSync(old1), false);
     assert.equal(existsSync(join(dedupDir, ".last-prune")), true);
 
-    // Second save 1 hour later skips scheduled prune
     const old2 = join(dedupDir, "old-2.json");
     await writeFile(old2, JSON.stringify({ lastPromptHash: "2" }) + "\n");
     await utimes(old2, fortyDaysAgo, fortyDaysAgo);
     saveRecallSessionState(stateDir, "s2", { lastPromptHash: "b", recalledOnce: true, seenUris: [] }, { now: now + 3_600_000 });
     assert.equal(existsSync(old2), true, "prune must be throttled within 24h");
 
-    // Direct pruneStaleRecallStates still prunes immediately
     assert.equal(pruneStaleRecallStates(stateDir, { now: now + 3_600_000 }), 1);
     assert.equal(existsSync(old2), false);
   } finally {
@@ -1127,7 +1151,7 @@ test("run-node.sh discovers GUI version-manager Node and prefers newest Node >= 
   }
 });
 
-test("redacts error-prefixed MCP retrievals and step-output spillover reads without touching ordinary source reads", () => {
+test("redacts error-prefixed MCP retrievals, multi-page and numbered step-output spillover reads without touching ordinary source reads", () => {
   const transcript = [
     JSON.stringify({ step_index: 0, type: "USER_INPUT", source: "USER_EXPLICIT", content: "check memories" }),
     JSON.stringify({
@@ -1137,8 +1161,7 @@ test("redacts error-prefixed MCP retrievals and step-output spillover reads with
       content: "",
       tool_calls: [
         { name: "call_mcp_tool", args: { ServerName: "openviking-memory", ToolName: "read", Arguments: { uri: "viking://user/u/memories/x.md" } } },
-        { name: "read_file", args: { Path: "/tmp/brain/conv/.system_generated/steps/12/output.txt" } },
-        { name: "read_file", args: { Path: "/tmp/repo/recall-guard.mjs" } },
+        { name: "call_mcp_tool", args: { ServerName: "openviking-memory", ToolName: "search", Arguments: { query: "large" } } },
       ],
     }),
     JSON.stringify({
@@ -1151,10 +1174,33 @@ test("redacts error-prefixed MCP retrievals and step-output spillover reads with
       step_index: 3,
       type: "GENERIC",
       source: "MODEL",
-      content: "Created At: 2026-12-30T00:00:02Z\nCompleted At: 2026-12-30T00:00:03Z\nShowing lines 1-20 of 20\n<openviking-read-source name=\"team\">\nOpenViking source: team. Use MCP _ov_source=\"team\".\nSPILLOVER TEAM MEMORY\n</openviking-read-source>",
+      content: "Created At: 2026-12-30T00:00:01Z\nCompleted At: 2026-12-30T00:00:02Z\nThe output was large and was saved to: file:///tmp/brain/conv/.system_generated/steps/99/output.txt",
     }),
     JSON.stringify({
       step_index: 4,
+      type: "PLANNER_RESPONSE",
+      source: "MODEL",
+      content: "",
+      tool_calls: [
+        { name: "read_file", args: { Path: "/tmp/brain/conv/.system_generated/steps/99/output.txt", StartLine: 121, EndLine: 458 } },
+        { name: "read_file", args: { Path: "/tmp/brain/conv/.system_generated/steps/12/output.txt" } },
+        { name: "read_file", args: { Path: "/tmp/repo/recall-guard.mjs" } },
+      ],
+    }),
+    JSON.stringify({
+      step_index: 5,
+      type: "GENERIC",
+      source: "MODEL",
+      content: "Created At: 2026-12-30T00:00:02Z\nCompleted At: 2026-12-30T00:00:03Z\nShowing lines 121-458 of 458\n- [memory 79%] viking://user/u/memories/team_secret.md LATER_PAGE_SECRET",
+    }),
+    JSON.stringify({
+      step_index: 6,
+      type: "GENERIC",
+      source: "MODEL",
+      content: "Created At: 2026-12-30T00:00:03Z\nCompleted At: 2026-12-30T00:00:04Z\nShowing lines 1-20 of 20\n1: <openviking-read-source name=\"team\">\n2: OpenViking source: team. Use MCP _ov_source=\"team\".\n3: NUMBERED_SPILLOVER_SECRET\n4: </openviking-read-source>",
+    }),
+    JSON.stringify({
+      step_index: 7,
       type: "GENERIC",
       source: "MODEL",
       content: "Created At: 2026-12-30T00:00:04Z\nCompleted At: 2026-12-30T00:00:05Z\nShowing lines 1-5 of 5\nconst re = /<openviking-read-source\\b/;\n",
@@ -1165,8 +1211,12 @@ test("redacts error-prefixed MCP retrievals and step-output spillover reads with
   const turns = extractCaptureTurns(entries, { captureAssistantTurns: true, captureMaxLength: 24000, captureToolMaxChars: 1000000 });
   const toolOutputs = turns.flatMap((t) => (t.parts || []).filter((p) => p.type === "tool" && p.tool_output !== undefined).map((p) => ({ name: p.tool_name, output: p.tool_output })));
 
-  assert.equal(toolOutputs.length, 3);
+  assert.equal(toolOutputs.length, 5);
   assert.equal(toolOutputs[0].output, "[OpenViking retrieved content omitted from memory capture]");
-  assert.equal(toolOutputs[1].output, "[OpenViking retrieved content omitted from memory capture]");
-  assert.match(toolOutputs[2].output, /const re = \/<openviking-read-source/);
+  assert.equal(toolOutputs[2].output, "[OpenViking retrieved content omitted from memory capture]");
+  assert.equal(toolOutputs[3].output, "[OpenViking retrieved content omitted from memory capture]");
+  assert.match(toolOutputs[4].output, /const re = \/<openviking-read-source/);
+  const serialized = JSON.stringify(turns);
+  assert.equal(serialized.includes("LATER_PAGE_SECRET"), false);
+  assert.equal(serialized.includes("NUMBERED_SPILLOVER_SECRET"), false);
 });

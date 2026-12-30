@@ -101,11 +101,13 @@ export function mergeCodexConfig(config, { packageRoot, nodePath, stateHome, pre
   };
 }
 
-export function mergeProjectCodexConfig(config, { enabled } = {}) {
+export function mergeProjectCodexConfig(config, { enabled, stateHome } = {}) {
   if (enabled !== undefined && typeof enabled !== "boolean") {
     throw new TypeError("enabled must be a boolean or undefined");
   }
   const current = inspectConfig(config, "config");
+  const hadLegacyServerCommand = typeof current.server.command === "string"
+    || Array.isArray(current.server.args);
   const plugin = {
     ...current.plugin,
     mcp_servers: {
@@ -114,6 +116,9 @@ export function mergeProjectCodexConfig(config, { enabled } = {}) {
     },
   };
   const server = { ...current.server };
+  for (const field of ["command", "args", "startup_timeout_sec"]) {
+    delete server[field];
+  }
   if (typeof enabled === "boolean") {
     plugin.enabled = enabled;
     server.enabled = enabled;
@@ -128,9 +133,34 @@ export function mergeProjectCodexConfig(config, { enabled } = {}) {
   if (Object.hasOwn(current.plugins, ORIGINAL_PLUGIN_ID)) {
     plugins[ORIGINAL_PLUGIN_ID] = { ...current.originalPlugin, enabled: false };
   }
-  return {
+  const result = {
     ...config,
     plugins,
     mcp_servers: { ...current.servers, [SERVER_ID]: server },
   };
+  if (hadLegacyServerCommand && Object.hasOwn(config, "features")) {
+    const nextFeatures = { ...current.features };
+    if (nextFeatures.hooks === true && nextFeatures.plugin_hooks === true) {
+      delete nextFeatures.hooks;
+      delete nextFeatures.plugin_hooks;
+    }
+    if (Object.keys(nextFeatures).length > 0) result.features = nextFeatures;
+    else delete result.features;
+  }
+  if (Object.hasOwn(config, "sandbox_workspace_write") && Array.isArray(current.sandbox.writable_roots)) {
+    const legacyRoots = new Set(
+      typeof stateHome === "string" && stateHome.trim()
+        ? [join(stateHome, "codex-plugin-state"), join(stateHome, "logs")]
+        : [],
+    );
+    const isWizardStateRoot = (root) => legacyRoots.has(root)
+      || (hadLegacyServerCommand && /[\\/]\.openviking[\\/](?:codex-plugin-state|logs)$/.test(root));
+    const keptRoots = current.sandbox.writable_roots.filter((root) => !isWizardStateRoot(root));
+    const nextSandbox = { ...current.sandbox };
+    if (keptRoots.length > 0) nextSandbox.writable_roots = keptRoots;
+    else delete nextSandbox.writable_roots;
+    if (Object.keys(nextSandbox).length > 0) result.sandbox_workspace_write = nextSandbox;
+    else delete result.sandbox_workspace_write;
+  }
+  return result;
 }

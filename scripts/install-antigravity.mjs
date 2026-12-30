@@ -150,7 +150,6 @@ export function installAntigravity({
   const geminiPluginsDir = join(geminiConfigDir, "plugins");
   const geminiMcpConfigPath = join(geminiConfigDir, "mcp_config.json");
 
-  // Validate mcp_config.json and every plugin destination before mutating any filesystem state.
   const { raw: originalMcpRaw, data: mcpConfig } = readJsonFileOrEmpty(
     geminiMcpConfigPath,
     "Antigravity mcp_config.json",

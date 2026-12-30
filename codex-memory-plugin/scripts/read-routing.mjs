@@ -242,14 +242,17 @@ function writeCooldownEntry(filePath, entry) {
     writeFileSync(tmp, JSON.stringify(entry) + "\n", { mode: 0o600 });
     renameSync(tmp, filePath);
   } catch {
-    try { unlinkSync(tmp); } catch { /* ignore */ }
-    // Best-effort cooldown persistence must never break hook execution.
+    try { unlinkSync(tmp); } catch {}
   }
 }
 
 export function isSourceCoolingDown(baseUrl, { scope = "health", stateDir = "", now = Date.now(), env = process.env } = {}) {
   if (resolveSourceCooldownMs(env) <= 0 || !baseUrl || !stateDir) return false;
-  const scopes = scope === "search" ? ["health", "search"] : [scope];
+  const scopes = scope === "search"
+    ? ["health", "search"]
+    : scope === "profile"
+      ? ["health", "profile"]
+      : [scope];
   for (const candidate of scopes) {
     const entry = readCooldownEntry(cooldownEntryPath(stateDir, baseUrl, candidate));
     const until = Number(entry?.until || 0);

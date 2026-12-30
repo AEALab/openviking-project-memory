@@ -524,7 +524,8 @@ test("OPENVIKING_SESSION_START_SKIP_HEURISTIC_COMMIT skips 1-active heuristic bu
   }
 });
 
-test("single-library profile reads respect OPENVIKING_PROFILE_TIMEOUT_MS and mark health cooldown on timeout", async () => {
+test("single-library profile reads respect OPENVIKING_PROFILE_TIMEOUT_MS and mark profile cooldown without poisoning health", async () => {
+  const { isSourceCoolingDown } = await import("./read-routing.mjs");
   const stateDir = await mkdtemp(join(tmpdir(), "ov-codex-profile-timeout-"));
   const requests = [];
   try {
@@ -535,7 +536,6 @@ test("single-library profile reads respect OPENVIKING_PROFILE_TIMEOUT_MS and mar
         writeJson(res, { status: "ok", result: { healthy: true } });
         return;
       }
-      // Hang profile endpoints to exercise profileTimeoutMs instead of captureTimeoutMs
       if (url.pathname === "/api/v1/system/status" || url.pathname === "/api/v1/fs/ls" || url.pathname === "/api/v1/content/read") {
         return;
       }
@@ -556,15 +556,16 @@ test("single-library profile reads respect OPENVIKING_PROFILE_TIMEOUT_MS and mar
       const elapsed = Date.now() - t0;
       assert.deepEqual(output, {});
       assert.ok(elapsed < 4000, `expected profile timeout ~1s instead of 15s captureTimeoutMs, took ${elapsed}ms`);
+      assert.equal(isSourceCoolingDown(baseUrl, { scope: "profile", stateDir }), true);
+      assert.equal(isSourceCoolingDown(baseUrl, { scope: "health", stateDir }), false);
 
-      // Next startup skips health immediately due to cooldown set by timed-out profile read
-      const countAfterFirst = requests.length;
+      const profileRequestsBefore = requests.filter((p) => p !== "/health").length;
       const second = await runSessionStart(
         { session_id: "slow-profile-2", source: "startup", cwd: "/tmp/codex-profile-timeout" },
         env,
       );
       assert.deepEqual(second.output, {});
-      assert.equal(requests.length, countAfterFirst);
+      assert.equal(requests.filter((p) => p !== "/health").length, profileRequestsBefore);
     });
   } finally {
     await rm(stateDir, { recursive: true, force: true });

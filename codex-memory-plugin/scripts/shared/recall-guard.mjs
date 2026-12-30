@@ -16,7 +16,7 @@ import {
 import { dirname, join } from "node:path";
 
 const DEFAULT_PRUNE_AGE_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
-const DEFAULT_PRUNE_INTERVAL_MS = 24 * 60 * 60 * 1000; // 24 hours
+const DEFAULT_PRUNE_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const MAX_SEEN_URIS = 120;
 const DELEGATED_TASK_WAKEUP_RE = /^Delegated task\s+\S+[\s\S]*\[(completed|failed|cancelled)\]/i;
 
@@ -290,7 +290,7 @@ function writeFileAtomic(filePath, content) {
     writeFileSync(tmp, content, { mode: 0o600 });
     renameSync(tmp, filePath);
   } catch (error) {
-    try { unlinkSync(tmp); } catch { /* ignore */ }
+    try { unlinkSync(tmp); } catch {}
     throw error;
   }
 }
@@ -304,11 +304,11 @@ function maybePruneScheduled(stateDir, { maxAgeMs, now, excludeFile, intervalMs 
       const last = Number(readFileSync(stampPath, "utf8").trim());
       if (Number.isFinite(last) && now - last < intervalMs) return;
     }
-  } catch { /* proceed with prune */ }
+  } catch {}
   pruneStaleRecallStates(stateDir, { maxAgeMs, now, excludeFile });
   try {
     writeFileAtomic(stampPath, `${now}\n`);
-  } catch { /* best-effort stamp update */ }
+  } catch {}
 }
 
 export function saveRecallSessionState(stateDir, sessionId, state, { pruneOlderThanMs = DEFAULT_PRUNE_AGE_MS, now = Date.now() } = {}) {

@@ -46,60 +46,100 @@ async function enqueueRemainder(sessionId, payloads, startIndex, result, retryab
   return result;
 }
 
-const OVERSIZE_FALLBACK_MAX_CHARS = 16000;
+const OVERSIZE_BUDGET_TIERS = [256000, 64000, 16000, 4000];
 const OVERSIZE_SUFFIX = "\n[truncated due to payload size limit]";
+const OVERSIZE_OMITTED_CONTENT = "[message omitted: exceeded server payload limit]";
 
-function truncateForOversize(text, maxChars = OVERSIZE_FALLBACK_MAX_CHARS) {
+function truncateForOversize(text, maxChars) {
   const value = String(text || "");
   if (value.length <= maxChars) return value;
   return value.slice(0, Math.max(0, maxChars - OVERSIZE_SUFFIX.length)).trimEnd() + OVERSIZE_SUFFIX;
 }
 
-function compactOversizeMessage(message, maxChars = OVERSIZE_FALLBACK_MAX_CHARS) {
+function compactOversizeMessage(message, maxTotalChars) {
   if (!message || typeof message !== "object") return message;
   const next = { ...message };
-  if (typeof next.content === "string" && next.content.length > maxChars) {
-    next.content = truncateForOversize(next.content, maxChars);
+  if (typeof next.content === "string" && next.content.length > maxTotalChars) {
+    next.content = truncateForOversize(next.content, maxTotalChars);
   }
   if (Array.isArray(next.parts)) {
-    next.parts = next.parts.map((part) => {
-      if (!part || typeof part !== "object") return part;
+    if (maxTotalChars <= 4000) {
+      const textOnly = next.parts
+        .filter((p) => p && typeof p === "object" && typeof p.text === "string" && p.text.trim())
+        .map((p) => p.text.trim())
+        .join("\n");
+      const summary = textOnly
+        ? truncateForOversize(textOnly, maxTotalChars)
+        : `[${next.parts.length} part(s) truncated due to payload size limit]`;
+      delete next.parts;
+      next.content = summary;
+      return next;
+    }
+    const perPartCap = Math.max(256, Math.floor(maxTotalChars / Math.max(1, next.parts.length)));
+    let remaining = maxTotalChars;
+    const compactedParts = [];
+    for (const part of next.parts) {
+      if (!part || typeof part !== "object") continue;
+      if (remaining <= 0) break;
+      const cap = Math.min(perPartCap, remaining);
       const copy = { ...part };
-      if (typeof copy.text === "string" && copy.text.length > maxChars) {
-        copy.text = truncateForOversize(copy.text, maxChars);
+      if (typeof copy.text === "string" && copy.text.length > cap) {
+        copy.text = truncateForOversize(copy.text, cap);
       }
-      if (typeof copy.tool_output === "string" && copy.tool_output.length > maxChars) {
-        copy.tool_output = truncateForOversize(copy.tool_output, maxChars);
+      if (typeof copy.tool_output === "string" && copy.tool_output.length > cap) {
+        copy.tool_output = truncateForOversize(copy.tool_output, cap);
       }
       if (copy.tool_input && typeof copy.tool_input === "object") {
         const serialized = JSON.stringify(copy.tool_input);
-        if (serialized.length > maxChars) {
-          copy.tool_input = { truncated: truncateForOversize(serialized, maxChars) };
+        if (serialized.length > cap) {
+          copy.tool_input = { truncated: truncateForOversize(serialized, cap) };
         }
       }
-      return copy;
-    });
+      remaining -= JSON.stringify(copy).length;
+      compactedParts.push(copy);
+    }
+    next.parts = compactedParts;
   }
   return next;
+}
+
+function buildMinimalOversizePlaceholder(message) {
+  const minimal = {
+    role: typeof message?.role === "string" ? message.role : "user",
+    content: OVERSIZE_OMITTED_CONTENT,
+  };
+  if (message?.peer_id) minimal.peer_id = message.peer_id;
+  return minimal;
+}
+
+async function retrySingleOversize(sendBody, message, initialLen, wrap) {
+  let prevLen = initialLen;
+  let lastRes = null;
+  for (const tier of OVERSIZE_BUDGET_TIERS) {
+    const candidate = wrap(compactOversizeMessage(message, tier));
+    if (candidate.length >= prevLen) continue;
+    prevLen = candidate.length;
+    lastRes = await sendBody(candidate);
+    if (lastRes?.ok || Number(lastRes?.status || 0) !== 413) return lastRes;
+  }
+  const minimal = wrap(buildMinimalOversizePlaceholder(message));
+  if (minimal.length < prevLen) {
+    lastRes = await sendBody(minimal);
+  }
+  return lastRes;
 }
 
 async function sendSerial(fetchJSON, sessionId, payloads, startIndex, opts, result) {
   result.usedBatch = false;
   const encodedSid = encodeURIComponent(sessionId);
+  const endpoint = `/api/v1/sessions/${encodedSid}/messages`;
+  const sendBody = (body) => fetchJSON(endpoint, { method: "POST", body });
   for (let i = startIndex; i < payloads.length; i++) {
     const rawBody = JSON.stringify(payloads[i]);
-    let res = await fetchJSON(`/api/v1/sessions/${encodedSid}/messages`, {
-      method: "POST",
-      body: rawBody,
-    });
+    let res = await sendBody(rawBody);
     if (!res?.ok && Number(res?.status || 0) === 413) {
-      const compactBody = JSON.stringify(compactOversizeMessage(payloads[i]));
-      if (compactBody.length < rawBody.length) {
-        res = await fetchJSON(`/api/v1/sessions/${encodedSid}/messages`, {
-          method: "POST",
-          body: compactBody,
-        });
-      }
+      const retried = await retrySingleOversize(sendBody, payloads[i], rawBody.length, JSON.stringify);
+      if (retried) res = retried;
     }
     if (res?.ok) {
       result.sent++;
@@ -120,11 +160,10 @@ async function sendSerial(fetchJSON, sessionId, payloads, startIndex, opts, resu
 }
 
 async function sendBatchChunk(fetchJSON, encodedSid, chunk, opts, result) {
+  const endpoint = `/api/v1/sessions/${encodedSid}/messages/batch`;
+  const sendBody = (body) => fetchJSON(endpoint, { method: "POST", body });
   const rawBody = JSON.stringify({ messages: chunk });
-  const res = await fetchJSON(`/api/v1/sessions/${encodedSid}/messages/batch`, {
-    method: "POST",
-    body: rawBody,
-  });
+  const res = await sendBody(rawBody);
   if (res?.ok) {
     result.sent += chunk.length;
     await opts.onSent?.(chunk.length);
@@ -142,19 +181,18 @@ async function sendBatchChunk(fetchJSON, encodedSid, chunk, opts, result) {
       if (!left.ok) return left;
       return sendBatchChunk(fetchJSON, encodedSid, chunk.slice(mid), opts, result);
     }
-    const compactBody = JSON.stringify({ messages: [compactOversizeMessage(chunk[0])] });
-    if (compactBody.length < rawBody.length) {
-      const retry = await fetchJSON(`/api/v1/sessions/${encodedSid}/messages/batch`, {
-        method: "POST",
-        body: compactBody,
-      });
-      if (retry?.ok) {
-        result.sent += 1;
-        await opts.onSent?.(1);
-        return { ok: true };
-      }
-      return { ok: false, res: retry };
+    const retry = await retrySingleOversize(
+      sendBody,
+      chunk[0],
+      rawBody.length,
+      (msg) => JSON.stringify({ messages: [msg] }),
+    );
+    if (retry?.ok) {
+      result.sent += 1;
+      await opts.onSent?.(1);
+      return { ok: true };
     }
+    if (retry) return { ok: false, res: retry };
   }
   return { ok: false, res };
 }

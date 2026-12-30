@@ -245,7 +245,7 @@ async function buildSessionProfileContext(
           if (skipPrimary && source.primary) return "";
           const peerId = resolveEffectivePeerId({ cfg: source.config, cwd }).peerId;
           if (!(source.primary && primaryHealthy)) {
-            if (isSourceCoolingDown(source.config.baseUrl, { scope: "health", stateDir })) {
+            if (isSourceCoolingDown(source.config.baseUrl, { scope: "profile", stateDir })) {
               log("profile_source_cooldown_skip", { source: source.name });
               return "";
             }
@@ -260,28 +260,38 @@ async function buildSessionProfileContext(
               return "";
             }
             clearSourceCooldown(source.config.baseUrl, { scope: "health", stateDir });
+          } else if (isSourceCoolingDown(source.config.baseUrl, { scope: "profile", stateDir })) {
+            log("profile_source_cooldown_skip", { source: source.name });
+            return "";
           }
-          const profileDeadline = Math.min(Date.now() + cfg.profileTimeoutMs, deadlineMs);
-          let timedOut = false;
+          const profileBudgetEnd = Date.now() + cfg.profileTimeoutMs;
+          const profileDeadline = Math.min(profileBudgetEnd, deadlineMs);
+          let sourceTimedOut = false;
           const request = async (path, init, options = {}) => {
             const remaining = profileDeadline - Date.now();
             if (remaining <= 0) {
-              timedOut = true;
+              if (Date.now() >= profileBudgetEnd) sourceTimedOut = true;
               return { ok: false, status: 0, timedOut: true };
             }
+            const requested = Number(options.timeoutMs) || cfg.profileTimeoutMs;
+            const effective = Math.max(1, Math.min(requested, remaining));
             const res = await requestReadJSON(source, path, init, {
               ...options,
               actorPeerId: peerId,
-              timeoutMs: Math.max(1, Math.min(Number(options.timeoutMs) || cfg.profileTimeoutMs, remaining)),
+              timeoutMs: effective,
             });
-            if (res.timedOut) timedOut = true;
+            if (res.timedOut && (effective >= requested || Date.now() >= profileBudgetEnd)) {
+              sourceTimedOut = true;
+            }
             return res;
           };
           const profile = await buildProfileBlock(
             request, Math.floor(cfg.profileTokenBudget / routing.sources.length), peerId,
           );
-          if (timedOut) {
-            markSourceCooldown(source.config.baseUrl, { scope: "health", stateDir });
+          if (sourceTimedOut) {
+            markSourceCooldown(source.config.baseUrl, { scope: "profile", stateDir });
+          } else if (profile?.block) {
+            clearSourceCooldown(source.config.baseUrl, { scope: "profile", stateDir });
           }
           return profile?.block ? formatReadSource(source.name, profile.block) : "";
         } catch (error) {
@@ -291,19 +301,28 @@ async function buildSessionProfileContext(
       }));
       return wrapProfileContext(blocks.filter(Boolean).join("\n\n"));
     }
-    const profileDeadline = Math.min(Date.now() + cfg.profileTimeoutMs, deadlineMs);
-    let timedOut = false;
+    if (isSourceCoolingDown(cfg.baseUrl, { scope: "profile", stateDir })) {
+      log("profile_source_cooldown_skip", { source: "primary" });
+      return "";
+    }
+    const profileBudgetEnd = Date.now() + cfg.profileTimeoutMs;
+    const profileDeadline = Math.min(profileBudgetEnd, deadlineMs);
+    let sourceTimedOut = false;
     const boundedRequest = async (path, init, options = {}) => {
       const remaining = profileDeadline - Date.now();
       if (remaining <= 0) {
-        timedOut = true;
+        if (Date.now() >= profileBudgetEnd) sourceTimedOut = true;
         return { ok: false, status: 0, timedOut: true };
       }
+      const requested = Number(options.timeoutMs) || cfg.profileTimeoutMs;
+      const effective = Math.max(1, Math.min(requested, remaining));
       const res = await requestJSON(path, init, {
         ...options,
-        timeoutMs: Math.max(1, Math.min(Number(options.timeoutMs) || cfg.profileTimeoutMs, remaining)),
+        timeoutMs: effective,
       });
-      if (res.timedOut) timedOut = true;
+      if (res.timedOut && (effective >= requested || Date.now() >= profileBudgetEnd)) {
+        sourceTimedOut = true;
+      }
       return res;
     };
     const profile = await buildProfileBlock(
@@ -311,8 +330,10 @@ async function buildSessionProfileContext(
       cfg.profileTokenBudget,
       activePeerId,
     );
-    if (timedOut) {
-      markSourceCooldown(cfg.baseUrl, { scope: "health", stateDir });
+    if (sourceTimedOut) {
+      markSourceCooldown(cfg.baseUrl, { scope: "profile", stateDir });
+    } else if (profile?.block) {
+      clearSourceCooldown(cfg.baseUrl, { scope: "profile", stateDir });
     }
     if (!profile?.block) {
       log("skip", { stage: "profile_inject", reason: "no profile content" });

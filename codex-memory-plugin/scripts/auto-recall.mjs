@@ -140,23 +140,25 @@ async function fetchJSON(path, init = {}, options = {}, source = null) {
     const remainingMs = source.deadline - Date.now();
     if (remainingMs <= 0) return { ok: false, status: 0, timedOut: true, budgetExhausted: true };
     const requestedTimeoutMs = Math.max(200, Number(options.timeoutMs) || source.config.timeoutMs);
-    const starvedByBudget = remainingMs < 200;
+    const effectiveTimeoutMs = Math.max(1, Math.min(requestedTimeoutMs, remainingMs));
+    const clippedByBudget = effectiveTimeoutMs < Math.floor(requestedTimeoutMs * 0.75);
     const res = await requestReadJSON(source, path, init, {
       ...options,
-      timeoutMs: Math.max(1, Math.min(requestedTimeoutMs, remainingMs)),
+      timeoutMs: effectiveTimeoutMs,
       actorPeerId: options.actorPeerId ?? resolveEffectivePeerId({ cfg: source.config, cwd: process.cwd() }).peerId,
     });
-    if (res.timedOut && starvedByBudget) res.budgetExhausted = true;
+    if (res.timedOut && clippedByBudget) res.budgetExhausted = true;
     return res;
   }
   const requestedTimeoutMs = Math.max(200, Number(options.timeoutMs) || cfg.timeoutMs);
   const remainingMs = Number.isFinite(options.deadline) ? options.deadline - Date.now() : Infinity;
   if (remainingMs <= 0) return { ok: false, status: 0, timedOut: true, budgetExhausted: true };
-  const starvedByBudget = remainingMs < 200;
+  const effectiveTimeoutMs = Math.max(1, Math.min(requestedTimeoutMs, remainingMs));
+  const clippedByBudget = effectiveTimeoutMs < Math.floor(requestedTimeoutMs * 0.75);
   const controller = new AbortController();
   const timer = setTimeout(
     () => controller.abort(),
-    Math.max(1, Math.min(requestedTimeoutMs, remainingMs)),
+    effectiveTimeoutMs,
   );
   try {
     const headers = { "Content-Type": "application/json" };
@@ -181,7 +183,7 @@ async function fetchJSON(path, init = {}, options = {}, source = null) {
       ok: false,
       status: 0,
       timedOut,
-      ...(timedOut && starvedByBudget ? { budgetExhausted: true } : {}),
+      ...(timedOut && clippedByBudget ? { budgetExhausted: true } : {}),
     };
   } finally {
     clearTimeout(timer);

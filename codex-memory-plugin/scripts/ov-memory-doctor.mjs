@@ -172,9 +172,7 @@ function lookupProjectTrust(userConfig, trustDir) {
       if (canonicalDirectory(rawPath) === trustDir && values?.trust_level !== undefined) {
         return values.trust_level;
       }
-    } catch {
-      // Ignore unresolvable project trust entries.
-    }
+    } catch {}
   }
   return undefined;
 }

@@ -84,16 +84,37 @@ function resolveToolCallArgs(toolCall) {
 const ANTIGRAVITY_META_LINE_RE = /^(?:Created At|Completed At|Started At|Updated At|Status|Command Status|Duration):\s*[^\r\n]*$/i;
 const ANTIGRAVITY_TIMESTAMP_LINE_RE = /^(?:Created At|Completed At|Started At|Updated At):\s*\S/i;
 const STEP_OUTPUT_PATH_RE = /(?:^|[\\/])\.system_generated[\\/]steps[\\/]\d+[\\/]output\.txt$/i;
+const SAVED_OUTPUT_PATH_RE = /(?:file:\/\/)?([^\s"'`<>()]*?\.system_generated[\\/]steps[\\/]\d+[\\/]output\.txt)/gi;
 const READ_FILE_HEADER_RE = /^(?:Showing lines \d+-\d+ of \d+|Partial read \([^)]+\)[^\n]*)\r?\n/;
-const SPILLOVER_READ_SOURCE_RE = /^\s*<openviking-read-source\b[^>]*>\r?\nOpenViking source:\s*/;
+const SPILLOVER_READ_SOURCE_RE = /^\s*(?:\d+:\s*)?<openviking-read-source\b[^>]*>\r?\n(?:\d+:\s*)?OpenViking source:\s*/;
 const RETRIEVAL_OMITTED = "[OpenViking retrieved content omitted from memory capture]";
 
-function isRetrievalSpilloverRead(toolName, toolArgs, output) {
+function isOpenVikingRetrievalTool(toolName) {
+  const name = String(toolName || "");
+  return /openviking/i.test(name)
+    && /(?:^|__)(?:find|search|read|list|tree|grep|glob|health)$/i.test(name);
+}
+
+function normalizeStepOutputPath(rawPath) {
+  return String(rawPath || "").trim().replace(/^file:\/\//i, "");
+}
+
+function collectSavedOutputPaths(toolName, output, targetSet) {
+  if (!isOpenVikingRetrievalTool(toolName) || typeof output !== "string") return;
+  for (const match of output.matchAll(SAVED_OUTPUT_PATH_RE)) {
+    const normalized = normalizeStepOutputPath(match[1]);
+    if (normalized) targetSet.add(normalized);
+  }
+}
+
+function isRetrievalSpilloverRead(toolName, toolArgs, output, redactedPaths) {
   if (toolName !== "read_file" || typeof output !== "string") return false;
-  const path = typeof toolArgs?.Path === "string"
+  const rawPath = typeof toolArgs?.Path === "string"
     ? toolArgs.Path
     : (typeof toolArgs?.path === "string" ? toolArgs.path : "");
-  if (!STEP_OUTPUT_PATH_RE.test(path.trim())) return false;
+  const path = normalizeStepOutputPath(rawPath);
+  if (path && redactedPaths.has(path)) return true;
+  if (!STEP_OUTPUT_PATH_RE.test(path)) return false;
   const body = output.replace(READ_FILE_HEADER_RE, "");
   return SPILLOVER_READ_SOURCE_RE.test(body);
 }
@@ -135,6 +156,7 @@ export function normalizeAntigravityTranscript(rawContent) {
   const lines = String(rawContent || "").split(/\r?\n/).filter((l) => l.trim());
   const rolloutEntries = [];
   const pendingToolCalls = [];
+  const redactedStepOutputPaths = new Set();
 
   for (let idx = 0; idx < lines.length; idx += 1) {
     let step;
@@ -212,7 +234,8 @@ export function normalizeAntigravityTranscript(rawContent) {
       const rawOutput = typeof step.content === "string"
         ? stripAntigravityToolMetadata(step.content)
         : (step.content == null ? "" : JSON.stringify(step.content));
-      const output = isRetrievalSpilloverRead(toolName, matched?.args, rawOutput)
+      collectSavedOutputPaths(toolName, rawOutput, redactedStepOutputPaths);
+      const output = isRetrievalSpilloverRead(toolName, matched?.args, rawOutput, redactedStepOutputPaths)
         ? RETRIEVAL_OMITTED
         : rawOutput;
       rolloutEntries.push({

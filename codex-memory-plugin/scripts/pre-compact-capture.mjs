@@ -26,13 +26,8 @@ import {
 } from "./capture-utils.mjs";
 import { loadConfig } from "./config.mjs";
 import { createLogger } from "./debug-log.mjs";
-import {
-  clearSourceCooldown,
-  isSourceCoolingDown,
-  markSourceCooldown,
-  resolveHealthTimeoutMs,
-} from "./read-routing.mjs";
-import { getStateDir, loadState, resolveOvSessionId, saveState, withSessionLock } from "./session-state.mjs";
+import { resolveHealthTimeoutMs } from "./read-routing.mjs";
+import { loadState, resolveOvSessionId, saveState, withSessionLock } from "./session-state.mjs";
 import { sendSessionMessages } from "./shared/batch-send.mjs";
 import { resolveEffectivePeerId } from "./shared/workspace-peer.mjs";
 
@@ -80,7 +75,7 @@ async function fetchJSONRes(path, init = {}, options = {}) {
     ? Math.floor(Number(options.timeoutMs))
     : cfg.captureTimeoutMs;
   const timeoutMs = Math.max(1, Math.min(requestedMs, remainingMs));
-  const starvedByBudget = remainingMs < 200;
+  const clippedByBudget = timeoutMs < requestedMs;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -98,7 +93,7 @@ async function fetchJSONRes(path, init = {}, options = {}) {
       ok: false,
       status: 0,
       timedOut,
-      ...(timedOut && starvedByBudget ? { budgetExhausted: true } : {}),
+      ...(timedOut && clippedByBudget ? { budgetExhausted: true } : {}),
       error: { message: err?.message || String(err) },
     };
   } finally {
@@ -179,27 +174,22 @@ async function main() {
   const sessionId = input.session_id || "unknown";
   const transcriptPath = input.transcript_path || null;
   const trigger = input.trigger || "auto";
-  const stateDir = getStateDir(cfg);
   return withSessionLock(sessionId, cfg, async () => {
     const state = await loadState(sessionId, cfg);
     activePeerId = cfg.peerId || state.workspacePeerId || resolveEffectivePeerId({ cfg, cwd: process.cwd() }).peerId;
     log("start", { sessionId, transcriptPath, trigger, hasPeer: Boolean(activePeerId) });
 
-    if (isSourceCoolingDown(cfg.baseUrl, { scope: "health", stateDir })) {
-      log("skip", { stage: "health_cooldown", baseUrl: cfg.baseUrl });
-      noop();
-      return;
-    }
-    const health = await fetchJSONRes("/health", {}, { timeoutMs: resolveHealthTimeoutMs(cfg.timeoutMs) });
+    const hasExplicitHealthTimeout = process.env.OPENVIKING_HEALTH_TIMEOUT_MS !== undefined
+      && String(process.env.OPENVIKING_HEALTH_TIMEOUT_MS).trim() !== "";
+    const healthTimeoutMs = hasExplicitHealthTimeout
+      ? resolveHealthTimeoutMs(cfg.timeoutMs)
+      : Math.min(Math.max(resolveHealthTimeoutMs(cfg.timeoutMs) * 3, 5000), cfg.captureTimeoutMs);
+    const health = await fetchJSONRes("/health", {}, { timeoutMs: healthTimeoutMs });
     if (!health.ok) {
-      if (health.timedOut && !health.budgetExhausted) {
-        markSourceCooldown(cfg.baseUrl, { scope: "health", stateDir });
-      }
       logError("health_check", "server unreachable");
       noop();
       return;
     }
-    clearSourceCooldown(cfg.baseUrl, { scope: "health", stateDir });
 
     const allTurns = await readTranscriptTurns(transcriptPath);
     const newTurns = allTurns.slice(state.capturedTurnCount);
