@@ -2,7 +2,7 @@
 
 面向 **Codex**、**Claude Code**、**Antigravity** 与 **T3 Code** 的社区扩展记忆插件（npm 包名 `@haowux/openviking-project-memory`），基于官方 OpenViking Codex memory plugin `0.7.7` 增强构建。
 
-> **说明**：本包为社区维护的独立扩展版（当前源码版本 `0.4.3`，三端插件版本 `0.7.7-project.13`），非官方发布版。包内不含任何真实 API Key、个人路径、内网地址或记忆数据，也不会自动部署 OpenViking 服务端。
+> **说明**：本包为社区维护的独立扩展版（当前源码版本 `0.4.4`，三端插件版本 `0.7.7-project.14`），非官方发布版。包内不含任何真实 API Key、个人路径、内网地址或记忆数据，也不会自动部署 OpenViking 服务端。
 
 ## 核心特性
 
@@ -29,7 +29,7 @@
 npm install -g @haowux/openviking-project-memory
 ```
 
-> 首次在交互终端全局安装时，会自动注册 Codex 插件并在未检测到连接配置时进入交互向导（`openviking-project-memory setup`）。若已存在连接配置或处于非交互/CI 环境，会跳过向导并保留原有配置。
+> 首次在交互终端全局安装时，若本机已安装 Codex CLI，会自动注册 Codex 插件并在未检测到连接配置时进入交互向导（`openviking-project-memory setup`）。若未检测到 Codex CLI，全局安装会跳过 Codex 自动注册并正常完成，便于仅使用 Antigravity / T3 Code 或 Claude Code 的用户直接执行后续注册命令。
 
 ### 2. 配置记忆库连接与项目规则
 
@@ -104,8 +104,14 @@ Codex、Antigravity / T3 Code 与 Claude Code 共用 `codex-memory-plugin/script
 | `OPENVIKING_RECALL_MODE` | `smart` | `smart`（首轮自动 + 后续意图触发）/ `first-only`（仅首轮）/ `always`（每轮触发）/ `off`（关闭自动召回，仅保留 `SessionStart` 索引与 MCP） |
 | `OPENVIKING_RECALL_SKIP_LOW_SIGNAL` | `1` | 设为 `0` 可关闭短确认词/低信号追问过滤 |
 | `OPENVIKING_RECALL_MAX_BULLETS_PER_SOURCE` | `3` | 过滤与去重后每个库最多注入的记忆条数 |
-| `OPENVIKING_TIMEOUT_MS` | `3500` | 单次 HTTP 请求超时（ms，Antigravity / Claude Code 与 Codex 双库默认） |
-| `OPENVIKING_RECALL_TIMEOUT_MS` | `6000` | 自动召回总预算超时（ms，Antigravity / Claude Code 与 Codex 双库默认） |
+| `OPENVIKING_HEALTH_TIMEOUT_MS` | `2000` | 快速 `/health` 可达性探针超时（ms），用于快速跳过断网或不可达源 |
+| `OPENVIKING_TIMEOUT_MS` | `8000`（Agy / Claude / 双库）<br>`15000`（Codex 单库） | Hook 单次检索 HTTP 请求超时（ms）；剩余预算不足 7s 时自动关闭服务端 `query_expansion` 防中途截断 |
+| `OPENVIKING_RECALL_TIMEOUT_MS` | `12000`（Agy / Claude / 双库）<br>`15000`（Codex 无压缩） | 自动召回总预算超时（ms）；启用本地压缩时沿用配置上限 |
+| `OPENVIKING_PROFILE_TIMEOUT_MS` | `8000` | `SessionStart` 注入用户画像与目录索引的总预算（ms） |
+| `OPENVIKING_MCP_TIMEOUT_MS` | `30000` | 长驻 stdio MCP 工具调用超时（ms），与 Hook 预算隔离，避免 `add_resource` / `remember` / 深度 `search` 被提前中断 |
+| `OPENVIKING_MCP_DISCOVERY_TIMEOUT_MS` | `5000` | 双库 MCP 启动阶段工具发现超时（ms）；启动期暂不可用的源在冷却期满后会在 `callTool` 时懒重连 |
+| `OPENVIKING_SOURCE_COOLDOWN_MS` | `60000` | 单源超时熔断冷却时间（ms，按源独立落盘；设为 `0` 可关闭） |
+| `OPENVIKING_CAPTURE_DEADLINE_MS` | `48000` | 异步 `Stop` / `PreCompact` 捕获与提交的内部总截止时间（ms），确保在宿主强杀前安全释放会话锁 |
 | `OPENVIKING_RECALL_COMPRESS` | `0`（Agy / Claude）<br>`1`（Codex） | 是否启用本地 `codex exec` 召回压缩；Antigravity 与 Claude Code 默认关闭，设为 `1` 可显式开启 |
 
 ---
@@ -217,40 +223,19 @@ chmod 600 "$HOME/.openviking/ovcli.conf"
 - **配置异常 fail-closed**：未批准、损坏、缺失或 URL 变更的项目/共享连接会直接停止发送，不会静默回退到其他库；修改连接或 Key 后需重启客户端并新建会话。
 - **写入隔离 ≠ 语义保密**：双库读取会向两端发送查询；直接注入的检索结果会自动从归档中剔除，但助手在回答中转述的内容仍可能被当前写入库记录。需严格隔绝上下文时请对目录设为 `separate`。
 - **凭据不进 Git**：项目级 `.openviking/ovcli.conf` 若被 Git 跟踪会被向导拒绝；含 Key 的配置与备份文件均以 `0600` 权限保存在用户目录下，请勿公开分享。
-- **锁文件人工核对**：若进程被强杀遗留状态目录中的 `<session-id>.lock` 或 `read-routing.json.lock`，请先核对锁内 PID 确认无活跃进程后再手动删除，插件不会自动强删。
+- **死锁自动回收**：若进程异常退出遗留状态目录中的 `<session-id>.lock`，下次加锁校验 PID 已退出（`ESRCH`）时会自动原子回收并重试；`read-routing.json.lock` 或活跃进程持有的锁仍需确认对应 PID 已退出。
 - **同会话不跨库重传**：同一会话固定绑定初始写入连接，无法验证身份归属的旧状态会保留并拒绝覆盖。
 
 ---
 
 ## 开发与验证
 
-安装依赖后运行全量包校验与单元测试：
+安装依赖后运行全量包校验与单元测试（`npm test` 已覆盖安装器、向导、三端适配器及全部 20 份独立 Codex 核心单测）：
 
 ```sh
 npm ci --ignore-scripts
 node verify-package.mjs
 npm test
-```
-
-运行 Codex 核心路由、捕获与双库回归测试：
-
-```sh
-node --test --test-concurrency=1 \
-  codex-memory-plugin/scripts/auto-recall.test.mjs \
-  codex-memory-plugin/scripts/read-routing.test.mjs \
-  codex-memory-plugin/scripts/combined-read-hooks.test.mjs \
-  codex-memory-plugin/scripts/combined-capture.test.mjs \
-  codex-memory-plugin/servers/combined-read.test.mjs \
-  codex-memory-plugin/scripts/ov-memory.test.mjs \
-  codex-memory-plugin/scripts/project-config.test.mjs \
-  codex-memory-plugin/scripts/project-routing.integration.test.mjs \
-  codex-memory-plugin/scripts/session-state.test.mjs \
-  codex-memory-plugin/scripts/capture-safety.test.mjs \
-  codex-memory-plugin/scripts/credentials-snapshot.test.mjs \
-  codex-memory-plugin/scripts/doctor.test.mjs \
-  codex-memory-plugin/servers/mcp-config-regression.test.mjs \
-  codex-memory-plugin/scripts/hook-paths.test.mjs \
-  verify-package.test.mjs
 ```
 
 > 注：上游 `codex-memory-plugin/scripts/marketplace.test.mjs` 依赖完整上游 OpenViking 仓库目录结构，不适用于本独立社区包；包结构与完整性以 `node verify-package.mjs` 为准。

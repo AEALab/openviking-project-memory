@@ -17,7 +17,16 @@ export function verifyPackage(directory) {
   }
   const readJson = (path) => JSON.parse(readFileSync(pathFor(path), "utf8"));
   const requireFile = (path) => {
-    assert.ok(lstatSync(pathFor(path)).isFile(), "Missing package file: " + path);
+    const st = lstatSync(pathFor(path));
+    assert.ok(st.isFile(), "Missing package file: " + path);
+    return path;
+  };
+  const requireExecutable = (path) => {
+    const st = lstatSync(pathFor(path));
+    assert.ok(st.isFile(), "Missing executable package file: " + path);
+    if (process.platform !== "win32") {
+      assert.ok((st.mode & 0o111) !== 0, "Package entrypoint must be executable: " + path);
+    }
     return path;
   };
   const actual = [];
@@ -50,7 +59,7 @@ export function verifyPackage(directory) {
   for (const path of ["LICENSE", "NOTICE.md", "README.md", "ov-memory.mjs",
     "openviking-project-memory.mjs", "scripts/install.mjs", "scripts/install-antigravity.mjs",
     "scripts/install-claude.mjs",
-    "scripts/codex-config.mjs", "scripts/setup-after-install.mjs",
+    "scripts/codex-config.mjs", "scripts/setup-after-install.mjs", "scripts/setup-wizard.mjs",
     "codex-memory-plugin/scripts/ov-memory.mjs", "codex-memory-plugin/scripts/read-routing.mjs",
     "codex-memory-plugin/scripts/shared/recall-guard.mjs",
     "codex-memory-plugin/servers/combined-read.mjs",
@@ -60,6 +69,9 @@ export function verifyPackage(directory) {
     "claude-memory-plugin/lib/adapter-utils.mjs", "claude-memory-plugin/lib/transcript-adapter.mjs",
     "claude-memory-plugin/scripts/ov-memory.mjs", "claude-memory-plugin/servers/mcp-proxy.mjs",
     "claude-memory-plugin/hooks/run-node.sh"]) requireFile(path);
+  for (const path of ["ov-memory.mjs", "openviking-project-memory.mjs",
+    "antigravity-memory-plugin/hooks/run-node.sh",
+    "claude-memory-plugin/hooks/run-node.sh"]) requireExecutable(path);
   const agyManifest = readJson(requireFile("antigravity-memory-plugin/plugin.json"));
   assert.equal(agyManifest.name, "openviking-memory");
   assert.equal(agyManifest.version, "0.7.7-project.14");

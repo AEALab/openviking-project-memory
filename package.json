@@ -36,7 +36,7 @@
   "scripts": {
     "postinstall": "node scripts/install.mjs --postinstall",
     "prepack": "node verify-package.mjs",
-    "test": "node --test --test-concurrency=1 scripts/*.test.mjs antigravity-memory-plugin/test/*.test.mjs claude-memory-plugin/test/*.test.mjs verify-package.test.mjs"
+    "test": "node --test --test-concurrency=1 scripts/*.test.mjs antigravity-memory-plugin/test/*.test.mjs claude-memory-plugin/test/*.test.mjs codex-memory-plugin/scripts/auto-capture.test.mjs codex-memory-plugin/scripts/auto-recall.test.mjs codex-memory-plugin/scripts/capture-safety.test.mjs codex-memory-plugin/scripts/capture-utils.test.mjs codex-memory-plugin/scripts/combined-capture.test.mjs codex-memory-plugin/scripts/combined-read-hooks.test.mjs codex-memory-plugin/scripts/credentials-snapshot.test.mjs codex-memory-plugin/scripts/doctor.test.mjs codex-memory-plugin/scripts/hook-paths.test.mjs codex-memory-plugin/scripts/ov-credentials.test.mjs codex-memory-plugin/scripts/ov-memory.test.mjs codex-memory-plugin/scripts/project-config.test.mjs codex-memory-plugin/scripts/project-routing.integration.test.mjs codex-memory-plugin/scripts/read-routing.test.mjs codex-memory-plugin/scripts/recall-compressor-profile.test.mjs codex-memory-plugin/scripts/session-start-commit.test.mjs codex-memory-plugin/scripts/session-state.test.mjs codex-memory-plugin/servers/*.test.mjs verify-package.test.mjs"
   },
   "dependencies": {
     "smol-toml": "1.9.1"
