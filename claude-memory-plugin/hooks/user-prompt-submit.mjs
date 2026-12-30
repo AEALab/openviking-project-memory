@@ -9,6 +9,7 @@ import {
   purifyRecallContext,
   readStdinText,
   resolveMaxBulletsPerSource,
+  resolveRecallScriptTimeoutMs,
   resolveUpstreamPluginRoot,
   resolveWorkspaceCwd,
   runUpstreamScript,
@@ -63,11 +64,7 @@ async function main() {
     OPENVIKING_RECALL_GUARD_BYPASS: "1",
     ...(excludeUris.length > 0 ? { OPENVIKING_RECALL_EXCLUDE_URIS: JSON.stringify(excludeUris) } : {}),
   });
-  const recallBudgetMs = Number(upstreamEnv.OPENVIKING_RECALL_TIMEOUT_MS || 12000);
-  const scriptTimeoutMs = Math.max(
-    18000,
-    (Number.isFinite(recallBudgetMs) && recallBudgetMs > 0 ? recallBudgetMs : 12000) + 6000,
-  );
+  const scriptTimeoutMs = resolveRecallScriptTimeoutMs(upstreamEnv, workspaceCwd);
 
   const result = await runUpstreamScript(scriptPath, {
     cwd: workspaceCwd,

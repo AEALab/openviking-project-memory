@@ -3,6 +3,8 @@ import { appendFileSync, existsSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { loadConfig } from "../../codex-memory-plugin/scripts/config.mjs";
+import { projectEnvironment } from "../../codex-memory-plugin/scripts/project-config.mjs";
 import {
   evaluateRecallGate,
   hasExplicitRecallIntent,
@@ -74,6 +76,20 @@ export function buildMcpUpstreamEnv(env = process.env, extra = {}) {
     OPENVIKING_HARNESS: env.OPENVIKING_HARNESS ?? "antigravity",
     ...extra,
   };
+}
+
+export function resolveRecallScriptTimeoutMs(upstreamEnv = process.env, cwd = process.cwd(), maxTimeoutMs = 40000) {
+  let recallBudgetMs = Number(upstreamEnv?.OPENVIKING_RECALL_TIMEOUT_MS);
+  if (!(Number.isFinite(recallBudgetMs) && recallBudgetMs > 0)) {
+    try {
+      const routedEnv = projectEnvironment(upstreamEnv, cwd);
+      recallBudgetMs = loadConfig(routedEnv).recallTimeoutMs;
+    } catch {
+      recallBudgetMs = 12000;
+    }
+  }
+  const safeBudget = Number.isFinite(recallBudgetMs) && recallBudgetMs > 0 ? recallBudgetMs : 12000;
+  return Math.min(maxTimeoutMs, Math.max(18000, safeBudget + 6000));
 }
 
 export function resolveWorkspaceCwd(input = {}, fallback = process.cwd()) {

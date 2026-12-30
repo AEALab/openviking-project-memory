@@ -13,6 +13,7 @@ import {
 import {
   buildMcpUpstreamEnv,
   buildUpstreamEnv,
+  resolveRecallScriptTimeoutMs,
   resolveUpstreamPluginRoot,
   runUpstreamScript,
 } from "../lib/adapter-utils.mjs";
@@ -425,14 +426,21 @@ test("claude buildUpstreamEnv and buildMcpUpstreamEnv preserve ovcli.conf overri
     assert.equal(defaultsCfg.mcpTimeoutMs, 30000);
     assert.equal(defaultsCfg.recallCompress, false);
 
-    const configuredCfg = loadConfig(buildUpstreamEnv({
+    const configuredEnv = buildUpstreamEnv({
       OPENVIKING_CLI_CONFIG_FILE: cliPath,
       OPENVIKING_CONFIG_FILE: join(dir, "missing-ov.conf"),
       OPENVIKING_CREDENTIAL_SOURCE: "cli",
-    }));
+    });
+    const configuredCfg = loadConfig(configuredEnv);
     assert.equal(configuredCfg.timeoutMs, 22000);
     assert.equal(configuredCfg.recallTimeoutMs, 32000);
     assert.equal(configuredCfg.recallLimit, 4);
+    assert.equal(resolveRecallScriptTimeoutMs(baseEnv, dir), 18000);
+    assert.equal(resolveRecallScriptTimeoutMs(configuredEnv, dir), 38000);
+    assert.equal(
+      resolveRecallScriptTimeoutMs({ ...configuredEnv, OPENVIKING_RECALL_TIMEOUT_MS: "120000" }, dir),
+      40000,
+    );
 
     const mcpEnv = buildMcpUpstreamEnv({});
     assert.equal(mcpEnv.OPENVIKING_HARNESS, "claude_code");

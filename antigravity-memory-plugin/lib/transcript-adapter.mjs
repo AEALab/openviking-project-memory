@@ -108,15 +108,27 @@ function collectSavedOutputPaths(toolName, output, targetSet) {
 }
 
 function isRetrievalSpilloverRead(toolName, toolArgs, output, redactedPaths) {
-  if (toolName !== "read_file" || typeof output !== "string") return false;
-  const rawPath = typeof toolArgs?.Path === "string"
-    ? toolArgs.Path
-    : (typeof toolArgs?.path === "string" ? toolArgs.path : "");
-  const path = normalizeStepOutputPath(rawPath);
-  if (path && redactedPaths.has(path)) return true;
-  if (!STEP_OUTPUT_PATH_RE.test(path)) return false;
-  const body = output.replace(READ_FILE_HEADER_RE, "");
-  return SPILLOVER_READ_SOURCE_RE.test(body);
+  if (typeof output !== "string") return false;
+  if (toolName === "read_file") {
+    const rawPath = typeof toolArgs?.Path === "string"
+      ? toolArgs.Path
+      : (typeof toolArgs?.path === "string" ? toolArgs.path : "");
+    const path = normalizeStepOutputPath(rawPath);
+    if (path && redactedPaths.has(path)) return true;
+    if (!STEP_OUTPUT_PATH_RE.test(path)) return false;
+    const body = output.replace(READ_FILE_HEADER_RE, "");
+    return SPILLOVER_READ_SOURCE_RE.test(body);
+  }
+  if (toolName === "run_command" && redactedPaths.size > 0) {
+    const cmd = typeof toolArgs?.CommandLine === "string"
+      ? toolArgs.CommandLine
+      : (typeof toolArgs?.command === "string" ? toolArgs.command : "");
+    if (!cmd) return false;
+    for (const savedPath of redactedPaths) {
+      if (cmd.includes(savedPath)) return true;
+    }
+  }
+  return false;
 }
 
 function stripAntigravityToolMetadata(text) {

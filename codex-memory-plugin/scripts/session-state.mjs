@@ -223,14 +223,16 @@ async function inspectLockOwner(path, now = Date.now()) {
 async function reclaimStaleLock(path, expectedStat) {
   const reclaimPath = `${path}.reclaim`;
   let guardHandle = null;
+  let guardStat = null;
   try {
     guardHandle = await open(reclaimPath, "wx", 0o600);
     await guardHandle.writeFile(JSON.stringify({ pid: process.pid }));
+    guardStat = await guardHandle.stat();
   } catch (error) {
     if (error.code !== "EEXIST") return false;
     try {
-      const guardStat = await stat(reclaimPath);
-      if (Date.now() - guardStat.mtimeMs >= STALE_RECLAIM_GUARD_AGE_MS) {
+      const existingGuard = await stat(reclaimPath);
+      if (Date.now() - existingGuard.mtimeMs >= STALE_RECLAIM_GUARD_AGE_MS) {
         await rm(reclaimPath, { force: true }).catch(() => {});
       }
     } catch {
@@ -254,7 +256,14 @@ async function reclaimStaleLock(path, expectedStat) {
     return verified.missing;
   } finally {
     await guardHandle.close().catch(() => {});
-    await rm(reclaimPath, { force: true }).catch(() => {});
+    if (guardStat) {
+      try {
+        const currentGuard = await stat(reclaimPath);
+        if (currentGuard.ino === guardStat.ino && currentGuard.dev === guardStat.dev) {
+          await rm(reclaimPath, { force: true });
+        }
+      } catch {}
+    }
   }
 }
 

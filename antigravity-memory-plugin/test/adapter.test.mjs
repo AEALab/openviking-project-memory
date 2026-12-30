@@ -915,6 +915,12 @@ test("buildUpstreamEnv and buildMcpUpstreamEnv preserve ovcli.conf overrides whi
     assert.equal(configuredCfg.timeoutMs, 20000);
     assert.equal(configuredCfg.recallTimeoutMs, 30000);
     assert.equal(configuredCfg.recallLimit, 3);
+    assert.equal(adapterUtils.resolveRecallScriptTimeoutMs(baseEnv, dir), 18000);
+    assert.equal(adapterUtils.resolveRecallScriptTimeoutMs(configuredEnv, dir), 36000);
+    assert.equal(
+      adapterUtils.resolveRecallScriptTimeoutMs({ ...configuredEnv, OPENVIKING_RECALL_TIMEOUT_MS: "120000" }, dir),
+      40000,
+    );
 
     const mcpEnv = buildMcpUpstreamEnv({});
     assert.equal(mcpEnv.OPENVIKING_HARNESS, "antigravity");
@@ -1184,6 +1190,7 @@ test("redacts error-prefixed MCP retrievals, multi-page and numbered step-output
       tool_calls: [
         { name: "read_file", args: { Path: "/tmp/brain/conv/.system_generated/steps/99/output.txt", StartLine: 121, EndLine: 458 } },
         { name: "read_file", args: { Path: "/tmp/brain/conv/.system_generated/steps/12/output.txt" } },
+        { name: "run_command", args: { CommandLine: "cat /tmp/brain/conv/.system_generated/steps/99/output.txt" } },
         { name: "read_file", args: { Path: "/tmp/repo/recall-guard.mjs" } },
       ],
     }),
@@ -1203,7 +1210,13 @@ test("redacts error-prefixed MCP retrievals, multi-page and numbered step-output
       step_index: 7,
       type: "GENERIC",
       source: "MODEL",
-      content: "Created At: 2026-12-30T00:00:04Z\nCompleted At: 2026-12-30T00:00:05Z\nShowing lines 1-5 of 5\nconst re = /<openviking-read-source\\b/;\n",
+      content: "Created At: 2026-12-30T00:00:04Z\nCompleted At: 2026-12-30T00:00:05Z\nSHELL_SPILLOVER_SECRET",
+    }),
+    JSON.stringify({
+      step_index: 8,
+      type: "GENERIC",
+      source: "MODEL",
+      content: "Created At: 2026-12-30T00:00:05Z\nCompleted At: 2026-12-30T00:00:06Z\nShowing lines 1-5 of 5\nconst re = /<openviking-read-source\\b/;\n",
     }),
   ].join("\n");
 
@@ -1211,12 +1224,14 @@ test("redacts error-prefixed MCP retrievals, multi-page and numbered step-output
   const turns = extractCaptureTurns(entries, { captureAssistantTurns: true, captureMaxLength: 24000, captureToolMaxChars: 1000000 });
   const toolOutputs = turns.flatMap((t) => (t.parts || []).filter((p) => p.type === "tool" && p.tool_output !== undefined).map((p) => ({ name: p.tool_name, output: p.tool_output })));
 
-  assert.equal(toolOutputs.length, 5);
+  assert.equal(toolOutputs.length, 6);
   assert.equal(toolOutputs[0].output, "[OpenViking retrieved content omitted from memory capture]");
   assert.equal(toolOutputs[2].output, "[OpenViking retrieved content omitted from memory capture]");
   assert.equal(toolOutputs[3].output, "[OpenViking retrieved content omitted from memory capture]");
-  assert.match(toolOutputs[4].output, /const re = \/<openviking-read-source/);
+  assert.equal(toolOutputs[4].output, "[OpenViking retrieved content omitted from memory capture]");
+  assert.match(toolOutputs[5].output, /const re = \/<openviking-read-source/);
   const serialized = JSON.stringify(turns);
   assert.equal(serialized.includes("LATER_PAGE_SECRET"), false);
   assert.equal(serialized.includes("NUMBERED_SPILLOVER_SECRET"), false);
+  assert.equal(serialized.includes("SHELL_SPILLOVER_SECRET"), false);
 });
