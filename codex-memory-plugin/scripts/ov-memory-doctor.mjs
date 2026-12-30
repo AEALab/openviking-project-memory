@@ -24,6 +24,7 @@ import { dirname, join, resolve as resolvePath } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { loadConfig } from "./config.mjs";
+import { canonicalDirectory } from "./read-routing.mjs";
 import { getStateDir, listStates } from "./session-state.mjs";
 import {
   assessProbes,
@@ -60,6 +61,13 @@ const HOOK_EVENTS = ["session_start", "user_prompt_submit", "stop", "pre_compact
 const RC_MARKERS = ["# >>> openviking-codex-plugin >>>", "codex-plugin.rc.sh"];
 const REQUIRED_PLUGIN_FILES = [".codex-plugin/plugin.json", "hooks/hooks.json", ".mcp.json", "servers/mcp-proxy.mjs", "scripts/config.mjs", "scripts/auto-recall.mjs", "scripts/auto-capture.mjs"];
 
+let parseToml = null;
+try {
+  ({ parse: parseToml } = await import("smol-toml"));
+} catch {
+  // Standalone plugin cache copies without node_modules fall back to the minimal reader.
+}
+
 function parseArgs(argv) {
   const opts = { json: false, offline: false, timeoutMs: 5000, color: process.stdout.isTTY && !process.env.NO_COLOR };
   for (let i = 0; i < argv.length; i += 1) {
@@ -85,18 +93,32 @@ function tryJson(path) {
   }
 }
 
-/**
- * Minimal TOML reader — enough for config.toml's [section] headers (including
- * quoted dotted names) and scalar `key = value` lines. Values keep their raw
- * text except strings (unquoted) and booleans.
- */
-function readToml(path) {
-  let text;
-  try {
-    text = readFileSync(path, "utf-8");
-  } catch {
-    return null;
+function isTomlTable(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value) && !(value instanceof Date);
+}
+
+function formatTomlSegment(key) {
+  return /^[A-Za-z0-9_-]+$/.test(key) ? key : `"${key}"`;
+}
+
+function flattenTomlSections(root) {
+  const sections = { "": {} };
+  function visit(node, prefix) {
+    const target = sections[prefix] || (sections[prefix] = {});
+    for (const [key, value] of Object.entries(node)) {
+      if (isTomlTable(value)) {
+        const nextPrefix = prefix ? `${prefix}.${formatTomlSegment(key)}` : formatTomlSegment(key);
+        visit(value, nextPrefix);
+      } else {
+        target[key] = value;
+      }
+    }
   }
+  if (isTomlTable(root)) visit(root, "");
+  return sections;
+}
+
+function readTomlFallback(text) {
   const sections = { "": {} };
   let current = sections[""];
   for (const rawLine of text.split("\n")) {
@@ -121,22 +143,62 @@ function readToml(path) {
   return sections;
 }
 
+function readToml(path) {
+  let text;
+  try {
+    text = readFileSync(path, "utf-8");
+  } catch {
+    return null;
+  }
+  if (parseToml) {
+    try {
+      return flattenTomlSections(parseToml(text));
+    } catch {
+      return null;
+    }
+  }
+  return readTomlFallback(text);
+}
+
+function lookupProjectTrust(userConfig, trustDir) {
+  if (!userConfig) return undefined;
+  const direct = userConfig[`projects."${trustDir}"`]?.trust_level;
+  if (direct !== undefined) return direct;
+  for (const [section, values] of Object.entries(userConfig)) {
+    if (!section.startsWith('projects."') || !section.endsWith('"')) continue;
+    const rawPath = section.slice('projects."'.length, -1);
+    if (!rawPath || rawPath.includes('"')) continue;
+    try {
+      if (canonicalDirectory(rawPath) === trustDir && values?.trust_level !== undefined) {
+        return values.trust_level;
+      }
+    } catch {
+      // Ignore unresolvable project trust entries.
+    }
+  }
+  return undefined;
+}
+
 /** Inspect project overrides without claiming Codex loaded an unverified project. */
 function projectConfigs(userConfig) {
   const layers = [];
-  let dir = resolvePath(process.cwd());
-  while (dir !== homedir() && dir !== dirname(dir)) {
+  const homeDir = canonicalDirectory(homedir());
+  const canonicalCodexConfig = canonicalDirectory(CODEX_CONFIG);
+  let dir = canonicalDirectory(process.cwd());
+  while (dir !== homeDir && dir !== dirname(dir)) {
     const path = join(dir, ".codex", "config.toml");
-    const config = path === CODEX_CONFIG ? null : readToml(path);
+    const config = path === canonicalCodexConfig ? null : readToml(path);
     if (config) {
       let trustDir = dir;
       let trust;
       while (true) {
-        trust = userConfig?.[`projects."${trustDir}"`]?.trust_level;
+        trust = lookupProjectTrust(userConfig, trustDir);
         if (trust || trustDir === dirname(trustDir)) break;
         trustDir = dirname(trustDir);
       }
       layers.unshift({ path, config, trust });
+    } else if (path !== canonicalCodexConfig && existsPath(path)) {
+      layers.unshift({ path, config: null, parseError: true, trust: undefined });
     }
     if (existsPath(join(dir, ".git"))) break;
     dir = dirname(dir);
@@ -146,12 +208,22 @@ function projectConfigs(userConfig) {
 
 function checkCodexConfig(report) {
   const userConfig = readToml(CODEX_CONFIG);
-  if (!userConfig) report.warn(`${homeShort(CODEX_CONFIG)} not found`, "check the user configuration path used by Codex");
+  if (!userConfig) {
+    if (existsPath(CODEX_CONFIG)) {
+      report.fail(`${homeShort(CODEX_CONFIG)} could not be parsed as valid TOML`, "", "fix the TOML syntax in your Codex config.toml");
+    } else {
+      report.warn(`${homeShort(CODEX_CONFIG)} not found`, "check the user configuration path used by Codex");
+    }
+  }
   const layers = projectConfigs(userConfig);
   const merged = { ...userConfig };
   let projectOverride = false;
-  for (const { path, config, trust } of layers) {
+  for (const { path, config, trust, parseError } of layers) {
     report.info(`project config: ${homeShort(path)}`);
+    if (parseError) {
+      report.fail(`project config could not be parsed as valid TOML: ${homeShort(path)}`, "", "fix the TOML syntax in the project's .codex/config.toml");
+      continue;
+    }
     if (trust === "untrusted") {
       report.warn("project config is untrusted; its overrides are ignored", homeShort(path), "trust this project in Codex before using its project-only configuration");
       continue;
@@ -477,11 +549,22 @@ async function main() {
     report.section("Configuration");
     report.info("connection and activity checks skipped: plugin is disabled for the current directory", "project-only mode does not require a global OpenViking connection");
   } else {
-    cfg = loadConfig();
-    configInfo = checkConfig(report, cfg);
-    connection = await checkConnection(report, cfg, configInfo, opts);
-    serverHealth = await checkServerHealth(report, { baseUrl: cfg.baseUrl, ovConf: configInfo.ovConf, health: connection?.probes?.health, offline: opts.offline, timeoutMs: opts.timeoutMs });
-    await checkActivity(report, cfg, connection);
+    try {
+      cfg = loadConfig();
+    } catch (error) {
+      report.section("Configuration");
+      report.fail(
+        "failed to resolve OpenViking project/routing configuration",
+        error?.message || String(error),
+        "repair ~/.openviking/project-configs.json, ~/.openviking/read-routing.json, or the project's .openviking/ovcli.conf, or run openviking-project-memory setup",
+      );
+    }
+    if (cfg) {
+      configInfo = checkConfig(report, cfg);
+      connection = await checkConnection(report, cfg, configInfo, opts);
+      serverHealth = await checkServerHealth(report, { baseUrl: cfg.baseUrl, ovConf: configInfo.ovConf, health: connection?.probes?.health, offline: opts.offline, timeoutMs: opts.timeoutMs });
+      await checkActivity(report, cfg, connection);
+    }
   }
 
   if (opts.json) {
