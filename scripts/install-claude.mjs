@@ -13,13 +13,13 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const PLUGIN_NAME = "openviking-memory";
 const SKILL_NAMES = ["openviking-memory", "ov-experience-memory", "ov-memory", "ov-memory-doctor"];
-const HOOK_MARKER = "claude-memory-plugin/hooks/";
+const MANAGED_HOOK_PATTERN = /claude-memory-plugin(?:\/|\\{1,2})hooks(?:\/|\\{1,2})/;
 
 const HOOK_SPECS = [
   { event: "SessionStart", matcher: "startup|clear|resume", script: "session-start.mjs", timeout: 45 },
@@ -28,8 +28,16 @@ const HOOK_SPECS = [
   { event: "PreCompact", matcher: "*", script: "pre-compact.mjs", timeout: 60 },
 ];
 
-function quoteShellArg(value) {
-  return `"${String(value).replace(/(["\\$`])/g, "\\$1")}"`;
+function isWindowsPath(value) {
+  return /^[A-Za-z]:[\\/]/.test(value) || value.startsWith("\\\\");
+}
+
+export function quoteShellArg(value, platform = process.platform) {
+  const text = String(value);
+  if (platform === "win32" || isWindowsPath(text)) {
+    return `"${text.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1")}"`;
+  }
+  return `"${text.replace(/(["\\$`])/g, "\\$1")}"`;
 }
 
 function writeAtomicPrivate(path, content) {
@@ -70,16 +78,16 @@ function readJsonFileOrEmpty(path, label) {
 function isManagedHookEntry(group) {
   if (!group || typeof group !== "object" || !Array.isArray(group.hooks)) return false;
   return group.hooks.some(
-    (hook) => typeof hook?.command === "string"
-      && (hook.command.includes(HOOK_MARKER) || hook.command.includes("claude-memory-plugin\\hooks\\")),
+    (hook) => typeof hook?.command === "string" && MANAGED_HOOK_PATTERN.test(hook.command),
   );
 }
 
-function mergeClaudeHooks(settings, { nodePath, hooksDir }) {
+export function mergeClaudeHooks(settings, { nodePath, hooksDir }) {
   if (settings.hooks !== undefined
     && (typeof settings.hooks !== "object" || settings.hooks === null || Array.isArray(settings.hooks))) {
     throw new Error("Invalid Claude settings.json hooks field.");
   }
+  const joinPath = isWindowsPath(String(hooksDir)) ? win32.join : join;
   const nextHooks = { ...(settings.hooks || {}) };
   for (const spec of HOOK_SPECS) {
     const existing = nextHooks[spec.event];
@@ -87,7 +95,7 @@ function mergeClaudeHooks(settings, { nodePath, hooksDir }) {
       throw new Error(`Invalid Claude settings.json hooks.${spec.event} field.`);
     }
     const preserved = (existing || []).filter((group) => !isManagedHookEntry(group));
-    const scriptPath = join(hooksDir, spec.script);
+    const scriptPath = joinPath(hooksDir, spec.script);
     const managedEntry = {
       matcher: spec.matcher,
       hooks: [

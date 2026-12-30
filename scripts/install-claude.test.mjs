@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { installClaude } from "./install-claude.mjs";
+import { installClaude, mergeClaudeHooks, quoteShellArg } from "./install-claude.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -115,4 +115,53 @@ test("rejects malformed settings.json or .claude.json before making any writes a
   );
   assert.equal(existsSync(join(home, ".claude.json")), false);
   assert.equal(existsSync(join(claudeDir, "skills")), false);
+});
+
+test("quotes Windows paths without doubling backslashes and deduplicates hooks idempotently", () => {
+  const nodePath = "C:\\Users\\dev\\node.exe";
+  const hooksDir = "C:\\Users\\dev\\pkg\\claude-memory-plugin\\hooks";
+
+  assert.equal(quoteShellArg(nodePath), '"C:\\Users\\dev\\node.exe"');
+  assert.equal(quoteShellArg("C:\\Program Files\\nodejs\\node.exe"), '"C:\\Program Files\\nodejs\\node.exe"');
+  assert.equal(quoteShellArg("/usr/bin/$node", "linux"), '"/usr/bin/\\$node"');
+
+  const initial = {
+    hooks: {
+      SessionStart: [
+        { hooks: [{ type: "command", command: "echo user-hook", timeout: 10 }] },
+        // Legacy broken entry from an older Windows install that doubled backslashes.
+        {
+          matcher: "startup|clear|resume",
+          hooks: [{
+            type: "command",
+            command: '"C:\\\\Users\\\\dev\\\\node.exe" "C:\\\\Users\\\\dev\\\\pkg\\\\claude-memory-plugin\\\\hooks\\\\session-start.mjs"',
+            timeout: 45,
+          }],
+        },
+      ],
+    },
+  };
+
+  const first = mergeClaudeHooks(initial, { nodePath, hooksDir });
+  assert.equal(first.hooks.SessionStart.length, 2);
+  assert.equal(first.hooks.SessionStart[0].hooks[0].command, "echo user-hook");
+  assert.equal(
+    first.hooks.SessionStart[1].hooks[0].command,
+    '"C:\\Users\\dev\\node.exe" "C:\\Users\\dev\\pkg\\claude-memory-plugin\\hooks\\session-start.mjs"',
+  );
+  assert.equal(
+    first.hooks.UserPromptSubmit[0].hooks[0].command,
+    '"C:\\Users\\dev\\node.exe" "C:\\Users\\dev\\pkg\\claude-memory-plugin\\hooks\\user-prompt-submit.mjs"',
+  );
+  assert.equal(
+    first.hooks.Stop[0].hooks[0].command,
+    '"C:\\Users\\dev\\node.exe" "C:\\Users\\dev\\pkg\\claude-memory-plugin\\hooks\\stop.mjs"',
+  );
+  assert.equal(
+    first.hooks.PreCompact[0].hooks[0].command,
+    '"C:\\Users\\dev\\node.exe" "C:\\Users\\dev\\pkg\\claude-memory-plugin\\hooks\\pre-compact.mjs"',
+  );
+
+  const second = mergeClaudeHooks(first, { nodePath, hooksDir });
+  assert.deepEqual(second, first);
 });
