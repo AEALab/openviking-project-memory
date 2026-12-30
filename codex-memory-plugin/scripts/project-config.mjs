@@ -2,7 +2,7 @@
 import { readFileSync, existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import { normalizeConnectionUrl, resolveWriteSource, sourceConfig } from "./read-routing.mjs";
+import { canonicalDirectory, normalizeConnectionUrl, resolveWriteSource, sourceConfig } from "./read-routing.mjs";
 
 // Track provenance only; each resolution rereads and validates the original project's route.
 const projectRoutes = new WeakMap();
@@ -41,6 +41,31 @@ function routedConfig(env, cwd, route, cliFile) {
   return cliFile === undefined ? { env: routedEnv } : { env: routedEnv, cliFile };
 }
 
+function isExplicitEnvCredentials(env) {
+  const raw = (env.OPENVIKING_CREDENTIAL_SOURCE?.trim()
+    || env.OPENVIKING_CREDENTIALS_SOURCE?.trim()
+    || "").toLowerCase();
+  return raw === "env" || raw === "environment";
+}
+
+function lookupApprovedUrl(approved, canonicalConfigPath) {
+  if (Object.hasOwn(approved, canonicalConfigPath)) return approved[canonicalConfigPath];
+  let matched;
+  for (const [key, value] of Object.entries(approved)) {
+    const expanded = key.startsWith("~/") ? join(homedir(), key.slice(2)) : key;
+    if (!isAbsolute(expanded)) continue;
+    let canonicalKey;
+    try { canonicalKey = canonicalDirectory(expanded); }
+    catch { continue; }
+    if (canonicalKey !== canonicalConfigPath) continue;
+    if (matched !== undefined && matched !== value) {
+      throw new Error(`Invalid project OpenViking config: ${canonicalConfigPath}`);
+    }
+    matched = value;
+  }
+  return matched;
+}
+
 // Explicit launch overrides remain available; otherwise use the nearest project file.
 export function resolveProjectConfig(env = process.env, cwd = process.cwd()) {
   const previous = projectRoutes.get(env);
@@ -53,32 +78,41 @@ export function resolveProjectConfig(env = process.env, cwd = process.cwd()) {
     }
     return result;
   }
-  if (env.OPENVIKING_CLI_CONFIG_FILE?.trim()) return { env };
+  if (env.OPENVIKING_CLI_CONFIG_FILE?.trim() || isExplicitEnvCredentials(env)) return { env };
   let approved;
   try { approved = JSON.parse(readFileSync(join(homedir(), ".openviking", "project-configs.json"), "utf8")); }
   catch (err) { if (err.code === "ENOENT") approved = {}; else throw new Error("Invalid OpenViking project registry"); }
   if (!approved || typeof approved !== "object" || Array.isArray(approved)) {
     throw new Error("Invalid OpenViking project registry");
   }
-  const projectDirectory = resolve(cwd);
+  const homeDir = canonicalDirectory(homedir());
+  const projectDirectory = canonicalDirectory(cwd);
   let dir = projectDirectory;
   while (true) {
-    if (dir === homedir()) break;
+    if (dir === homeDir) break;
     const path = join(dir, ".openviking", "ovcli.conf");
     let raw;
     try { raw = readFileSync(path, "utf8"); }
     catch (err) {
       if (!["ENOENT", "ENOTDIR"].includes(err.code)) throw err;
-      if (approved[path]) throw new Error(`Invalid project OpenViking config: ${path}`);
+      if (lookupApprovedUrl(approved, path)) throw new Error(`Invalid project OpenViking config: ${path}`);
     }
     if (raw !== undefined) {
       let file;
       try {
         file = JSON.parse(raw);
-        const url = new URL(file.url);
-        if (!["http:", "https:"].includes(url.protocol) || url.username || url.password
+        if (!file || typeof file !== "object" || Array.isArray(file) || typeof file.url !== "string") {
+          throw new Error();
+        }
+        const rawUrl = file.url.trim();
+        const url = new URL(rawUrl);
+        if (!/^https?:\/\//i.test(rawUrl) || !["http:", "https:"].includes(url.protocol)
+          || !url.hostname || url.username || url.password || url.search || url.hash
           || typeof file.api_key !== "string" || !file.api_key.trim()) throw new Error();
-        if (!approved[path] || new URL(approved[path]).href !== url.href) throw new Error();
+        const approvedUrl = lookupApprovedUrl(approved, path);
+        if (typeof approvedUrl !== "string" || !approvedUrl.trim()
+          || normalizeConnectionUrl(approvedUrl).replace(/\/+$/, "")
+            !== normalizeConnectionUrl(rawUrl).replace(/\/+$/, "")) throw new Error();
       } catch {
         // Fail closed: a broken team config must never send its conversation to the default server.
         throw new Error(`Invalid project OpenViking config: ${path}`);

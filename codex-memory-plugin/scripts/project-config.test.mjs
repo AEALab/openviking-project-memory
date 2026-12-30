@@ -1,6 +1,6 @@
 // Community modification (2026-11-05): project routing and configurable multi-library reads.
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -9,7 +9,7 @@ import { resolveOpenVikingCredentials } from "./ov-credentials.mjs";
 import { getStateDir, assertSessionRoute } from "./session-state.mjs";
 
 test("project config overrides global, inherits in subdirectories, and stops at repository boundaries", () => {
-  const dir = mkdtempSync(join(tmpdir(), "ov-project-"));
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "ov-project-")));
   const previousHome = process.env.HOME;
   process.env.HOME = dir;
   try {
@@ -108,7 +108,7 @@ test("shared connections validate approved URLs and return the exact credential 
 });
 
 test("shared project mappings follow legacy approval precedence and revalidate their original directory", (t) => {
-  const root = mkdtempSync(join(tmpdir(), "ov-shared-project-"));
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "ov-shared-project-")));
   const originalHome = process.env.HOME;
   process.env.HOME = root;
   t.after(() => {
@@ -153,4 +153,57 @@ test("shared project mappings follow legacy approval precedence and revalidate t
   writeFileSync(registry, JSON.stringify({ [legacy]: "https://legacy.example" }));
   assert.equal(projectEnvironment({}, nested).OPENVIKING_CLI_CONFIG_FILE, legacy);
   assert.throws(() => resolveProjectConfig(env), /Invalid shared/);
+});
+
+test("project config resolves symlinked cwd, normalizes subpath trailing slashes, rejects query/hash, and honors env credential source", (t) => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "ov-project-symlink-")));
+  const previousHome = process.env.HOME;
+  process.env.HOME = dir;
+  t.after(() => {
+    if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const project = join(dir, "real-project");
+  const child = join(project, "packages", "app");
+  const linkedProject = join(dir, "linked-project");
+  const configPath = join(project, ".openviking", "ovcli.conf");
+  const registryPath = join(dir, ".openviking", "project-configs.json");
+  mkdirSync(join(dir, ".openviking"), { recursive: true });
+  mkdirSync(join(project, ".git"), { recursive: true });
+  mkdirSync(join(project, ".openviking"), { recursive: true });
+  mkdirSync(child, { recursive: true });
+  symlinkSync(project, linkedProject, "dir");
+
+  writeFileSync(configPath, JSON.stringify({ url: "https://team.example/openviking/", api_key: "team-key" }));
+  writeFileSync(registryPath, JSON.stringify({ [configPath]: "https://team.example/openviking" }));
+
+  const routed = projectEnvironment({}, join(linkedProject, "packages", "app"));
+  assert.equal(routed.OPENVIKING_CLI_CONFIG_FILE, configPath);
+  assert.equal(routed.OPENVIKING_CREDENTIAL_SOURCE, "cli");
+
+  writeFileSync(configPath, JSON.stringify({ url: "https://team.example/openviking", api_key: "team-key" }));
+  writeFileSync(registryPath, JSON.stringify({ [configPath]: "https://team.example/openviking/" }));
+  assert.equal(projectEnvironment({}, join(linkedProject, "packages", "app")).OPENVIKING_CLI_CONFIG_FILE, configPath);
+
+  for (const explicit of [
+    { OPENVIKING_CREDENTIAL_SOURCE: "env", OPENVIKING_URL: "https://env.example", OPENVIKING_API_KEY: "env-key" },
+    { OPENVIKING_CREDENTIAL_SOURCE: "ENV", OPENVIKING_URL: "https://env.example", OPENVIKING_API_KEY: "env-key" },
+    { OPENVIKING_CREDENTIALS_SOURCE: "env", OPENVIKING_URL: "https://env.example", OPENVIKING_API_KEY: "env-key" },
+    { OPENVIKING_CREDENTIAL_SOURCE: "environment", OPENVIKING_URL: "https://env.example", OPENVIKING_API_KEY: "env-key" },
+  ]) {
+    const resolved = resolveProjectConfig(explicit, join(linkedProject, "packages", "app"));
+    assert.equal(resolved.env, explicit);
+    assert.equal(resolved.env.OPENVIKING_CLI_CONFIG_FILE, undefined);
+    assert.equal(resolveOpenVikingCredentials(resolved.env).baseUrl, "https://env.example");
+  }
+
+  for (const badUrl of [
+    "https://team.example/openviking?token=secret",
+    "https://team.example/openviking#fragment",
+  ]) {
+    writeFileSync(configPath, JSON.stringify({ url: badUrl, api_key: "team-key" }));
+    writeFileSync(registryPath, JSON.stringify({ [configPath]: badUrl }));
+    assert.throws(() => projectEnvironment({}, join(linkedProject, "packages", "app")), /Invalid project OpenViking config/);
+  }
 });
