@@ -181,15 +181,50 @@ function cleanCapturedMemoryText(text) {
     .replace(/<openviking-read-source\b[^>]*>[\s\S]*?<\/openviking-read-source>/gi, " "));
 }
 
+const ANTIGRAVITY_META_LINE_RE = /^(?:Created At|Completed At|Started At|Updated At|Status|Command Status|Duration):\s*[^\r\n]*$/i;
+const ANTIGRAVITY_TIMESTAMP_LINE_RE = /^(?:Created At|Completed At|Started At|Updated At):\s*\S/i;
+
+function stripLeadingAntigravityHeaders(text) {
+  const raw = String(text || "");
+  if (!raw) return raw;
+  const lines = raw.split(/\r?\n/);
+  let i = 0;
+  while (i < lines.length && !lines[i].trim()) i += 1;
+  let sawTimestamp = false;
+  while (i < lines.length) {
+    const line = lines[i].trim();
+    if (!line) {
+      if (sawTimestamp) i += 1;
+      break;
+    }
+    if (ANTIGRAVITY_TIMESTAMP_LINE_RE.test(line)) {
+      sawTimestamp = true;
+      i += 1;
+      continue;
+    }
+    if (ANTIGRAVITY_META_LINE_RE.test(line)) {
+      i += 1;
+      continue;
+    }
+    break;
+  }
+  if (!sawTimestamp) return raw;
+  while (i < lines.length && !lines[i].trim()) i += 1;
+  return lines.slice(i).join("\n");
+}
+
 function isRetrievedMemoryOutput(part) {
   if (part.tool_name && !/(?:^|__)(?:find|search|read|list|tree|grep|glob|health)$/.test(part.tool_name)) return false;
   const sourceBlock = /^\s*<openviking-read-source\b[^>]*>/;
-  if (typeof part.tool_output === "string" && sourceBlock.test(part.tool_output)) return true;
+  const normalizedOutput = typeof part.tool_output === "string"
+    ? stripLeadingAntigravityHeaders(part.tool_output)
+    : part.tool_output;
+  if (typeof normalizedOutput === "string" && sourceBlock.test(normalizedOutput)) return true;
   try {
-    const result = typeof part.tool_output === "string" ? JSON.parse(part.tool_output) : part.tool_output;
+    const result = typeof normalizedOutput === "string" ? JSON.parse(normalizedOutput) : normalizedOutput;
     return result?._meta?.openvikingRead === true
       || (Array.isArray(result?.content) && result.content.some((item) =>
-        item.type === "text" && sourceBlock.test(item.text)));
+        item.type === "text" && sourceBlock.test(stripLeadingAntigravityHeaders(item.text))));
   } catch { return false; }
 }
 

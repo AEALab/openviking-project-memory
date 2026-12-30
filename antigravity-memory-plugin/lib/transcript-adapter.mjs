@@ -81,6 +81,38 @@ function resolveToolCallArgs(toolCall) {
   return args ?? {};
 }
 
+const ANTIGRAVITY_META_LINE_RE = /^(?:Created At|Completed At|Started At|Updated At|Status|Command Status|Duration):\s*[^\r\n]*$/i;
+const ANTIGRAVITY_TIMESTAMP_LINE_RE = /^(?:Created At|Completed At|Started At|Updated At):\s*\S/i;
+
+function stripAntigravityToolMetadata(text) {
+  const raw = String(text || "");
+  if (!raw) return "";
+  const lines = raw.split(/\r?\n/);
+  let i = 0;
+  while (i < lines.length && !lines[i].trim()) i += 1;
+  let sawTimestamp = false;
+  while (i < lines.length) {
+    const line = lines[i].trim();
+    if (!line) {
+      if (sawTimestamp) i += 1;
+      break;
+    }
+    if (ANTIGRAVITY_TIMESTAMP_LINE_RE.test(line)) {
+      sawTimestamp = true;
+      i += 1;
+      continue;
+    }
+    if (ANTIGRAVITY_META_LINE_RE.test(line)) {
+      i += 1;
+      continue;
+    }
+    break;
+  }
+  if (!sawTimestamp) return raw;
+  while (i < lines.length && !lines[i].trim()) i += 1;
+  return lines.slice(i).join("\n");
+}
+
 /**
  * Parse Antigravity transcript JSONL text and normalize into Codex-compatible
  * rollout entries accepted by upstream `codex-memory-plugin/scripts/auto-capture.mjs`.
@@ -110,6 +142,7 @@ export function normalizeAntigravityTranscript(rawContent) {
     }
 
     if (type === "USER_INPUT" || source === "USER_EXPLICIT") {
+      pendingToolCalls.length = 0;
       const promptText = extractUserPrompt(step.content);
       if (!promptText) continue;
       rolloutEntries.push({
@@ -135,7 +168,8 @@ export function normalizeAntigravityTranscript(rawContent) {
           },
         });
       }
-      if (Array.isArray(step.tool_calls)) {
+      if (Array.isArray(step.tool_calls) && step.tool_calls.length > 0) {
+        pendingToolCalls.length = 0;
         for (let i = 0; i < step.tool_calls.length; i += 1) {
           const tc = step.tool_calls[i];
           if (!tc || typeof tc !== "object") continue;
@@ -162,7 +196,7 @@ export function normalizeAntigravityTranscript(rawContent) {
       const callId = matched?.callId || `ag-generic-${stepIndex}`;
       const toolName = matched?.name || "tool";
       const output = typeof step.content === "string"
-        ? step.content
+        ? stripAntigravityToolMetadata(step.content)
         : (step.content == null ? "" : JSON.stringify(step.content));
       rolloutEntries.push({
         type: "response_item",

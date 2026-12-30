@@ -91,6 +91,30 @@ test("read tools keep ordinary marker mentions but omit structured retrieval res
   assert.ok(!JSON.stringify(turns).includes(privateText));
 });
 
+test("read tools redact retrieval outputs even when prefixed by Antigravity timestamp metadata", () => {
+  const prefixedSource = `Created At: 2026-12-28T10:00:00Z\nCompleted At: 2026-12-28T10:00:01Z\nStatus: DONE\n${wrapper}`;
+  const prefixedJson = `Created At: 2026-12-28T10:00:00Z\nCompleted At: 2026-12-28T10:00:01Z\n${JSON.stringify({
+    _meta: { openvikingRead: true },
+    content: [{ type: "text", text: privateText }],
+  })}`;
+
+  for (const output of [prefixedSource, prefixedJson]) {
+    const turns = extractCaptureTurns([
+      { payload: { type: "function_call", call_id: "ag-1", name: "openviking-memory__search", arguments: "{}" } },
+      { payload: { type: "function_call_output", call_id: "ag-1", output } },
+    ], cfg);
+    assert.ok(!JSON.stringify(turns).includes(privateText));
+    assert.match(turns[1].parts[0].tool_output, /omitted/);
+  }
+
+  // Ordinary non-retrieval tools must still keep timestamp-prefixed output verbatim.
+  const shellTurns = extractCaptureTurns([
+    { payload: { type: "function_call", call_id: "ag-2", name: "run_command", arguments: "{}" } },
+    { payload: { type: "function_call_output", call_id: "ag-2", output: prefixedSource } },
+  ], cfg);
+  assert.equal(shellTurns[1].parts[0].tool_output, prefixedSource);
+});
+
 test("retrieval filtering survives tool-output truncation and missing call records", () => {
   const result = { content: [{ type: "text", text: wrapper + "synthetic long result ".repeat(100) }],
     _meta: { openvikingRead: true } };
