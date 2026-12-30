@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -92,7 +92,10 @@ test("invalid TOML and incompatible tables stop before any Codex command without
 
 test("missing Codex leaves configuration untouched and releases the install lock", (t) => {
   const f = fixture(t, 'model = "existing"\n');
-  assert.throws(() => install({ ...f.options, run: () => ({ error: new Error("ENOENT") }) }), /compatible Codex CLI/);
+  assert.throws(
+    () => install({ ...f.options, run: () => ({ error: Object.assign(new Error("spawn codex ENOENT"), { code: "ENOENT" }) }) }),
+    (error) => error.code === "OV_CODEX_NOT_FOUND" && /compatible Codex CLI/.test(error.message),
+  );
   assert.equal(readFileSync(f.configPath, "utf8"), 'model = "existing"\n');
   assert.deepEqual(readdirSync(f.codexHome), ["config.toml"]);
 });
@@ -159,13 +162,63 @@ test("a local npm lifecycle install does not configure Codex", (t) => {
   assert.equal(existsSync(f.configPath), false);
 });
 
-test("a failed global npm registration fails visibly and explains how to retry", (t) => {
+test("global npm postinstall without Codex CLI exits 0 with instructions and leaves ~/.codex untouched", (t) => {
+  const home = mkdtempSync(join(tmpdir(), "openviking-project-memory-nocodex-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const codexHome = join(home, ".codex");
+  const result = spawnSync(process.execPath, [join(ROOT, "scripts/install.mjs"), "--postinstall"], {
+    env: {
+      ...process.env,
+      HOME: home,
+      USERPROFILE: home,
+      CODEX_HOME: codexHome,
+      PATH: join(home, "no executables"),
+      npm_config_global: "true",
+    },
+    encoding: "utf8",
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /Codex CLI was not detected/);
+  assert.match(result.stdout, /openviking-project-memory install-antigravity/);
+  assert.match(result.stdout, /openviking-project-memory install-claude/);
+  assert.match(result.stdout, /openviking-project-memory install/);
+  assert.equal(existsSync(codexHome), false);
+});
+
+test("explicit install CLI without Codex still exits 1", (t) => {
   const f = fixture(t);
+  const result = spawnSync(process.execPath, [join(ROOT, "scripts/install.mjs")], {
+    env: { ...f.options.env, PATH: join(f.home, "no executables") },
+    encoding: "utf8",
+  });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /compatible Codex CLI/);
+  assert.equal(existsSync(f.configPath), false);
+});
+
+test("a failed global npm registration fails visibly and explains how to retry", (t) => {
+  const f = fixture(t, "[broken-toml\n");
   const result = spawnSync(process.execPath, [join(ROOT, "scripts/install.mjs"), "--postinstall"], {
     env: { ...f.options.env, PATH: join(f.home, "no executables"), npm_config_global: "true" }, encoding: "utf8",
   });
   assert.equal(result.status, 1);
+  assert.match(result.stderr, /Invalid Codex config\.toml/);
   assert.match(result.stderr, /Automatic Codex registration failed/);
   assert.match(result.stderr, /npm install -g @haowux\/openviking-project-memory/);
-  assert.equal(existsSync(f.configPath), false);
+  assert.equal(readFileSync(f.configPath, "utf8"), "[broken-toml\n");
+
+  if (process.platform !== "win32") {
+    const f2 = fixture(t, 'model = "existing"\n');
+    const bin = join(f2.home, "bin");
+    mkdirSync(bin);
+    const fakeCodex = join(bin, "codex");
+    writeFileSync(fakeCodex, "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo codex 1.0; exit 0; fi\nexit 1\n");
+    chmodSync(fakeCodex, 0o755);
+    const failedCli = spawnSync(process.execPath, [join(ROOT, "scripts/install.mjs"), "--postinstall"], {
+      env: { ...f2.options.env, PATH: bin, npm_config_global: "true" }, encoding: "utf8",
+    });
+    assert.equal(failedCli.status, 1);
+    assert.match(failedCli.stderr, /Automatic Codex registration failed/);
+    assert.match(failedCli.stderr, /npm install -g @haowux\/openviking-project-memory/);
+  }
 });

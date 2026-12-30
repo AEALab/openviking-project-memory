@@ -2,7 +2,7 @@
 // Community addition: npm registration without changing connection credentials.
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -39,6 +39,10 @@ function saveConfig(path, expected, text) {
   } finally { rmSync(temporary, { force: true }); }
 }
 
+function isCodexNotFound(error) {
+  return error?.code === "ENOENT" || error?.message === "ENOENT";
+}
+
 export function install({
   env = process.env,
   home = homedir(),
@@ -51,16 +55,34 @@ export function install({
   const stateHome = join(home, ".openviking");
   const options = { packageRoot, nodePath: process.execPath, stateHome };
   const launch = resolveCodexLaunch({ pathValue: env.PATH, execPath: process.execPath });
-  const command = (args) => {
+  const command = (args, { cwd = codexHome } = {}) => {
     const result = run(launch.command, [...launch.argsPrefix, ...args], {
-      env: { ...env, CODEX_HOME: codexHome }, cwd: codexHome,
+      env: { ...env, CODEX_HOME: codexHome }, cwd,
       encoding: "utf8", timeout: 30_000, stdio: "pipe",
     });
     if (result.error || result.status !== 0) {
       // Codex errors may contain user config values; do not echo captured output.
-      throw new Error(`codex ${args.slice(0, 3).join(" ")} failed. Check that a compatible Codex CLI is on PATH, then run openviking-project-memory install again.`);
+      const error = new Error(`codex ${args.slice(0, 3).join(" ")} failed. Check that a compatible Codex CLI is on PATH, then run openviking-project-memory install again.`);
+      if (args[0] === "--version" && isCodexNotFound(result.error)) {
+        error.code = "OV_CODEX_NOT_FOUND";
+      }
+      throw error;
     }
   };
+
+  let codexHomeExists = false;
+  try {
+    lstatSync(codexHome);
+    codexHomeExists = true;
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+  let versionChecked = false;
+  if (!codexHomeExists) {
+    mergeCodexConfig({}, options);
+    command(["--version"], { cwd: existsSync(home) ? home : process.cwd() });
+    versionChecked = true;
+  }
 
   mkdirSync(codexHome, { recursive: true, mode: 0o700 });
   const lock = join(codexHome, ".openviking-project-memory-install.lock");
@@ -77,7 +99,7 @@ export function install({
     const original = readConfig(configPath);
     previousConfig = parseConfig(original);
     mergeCodexConfig(previousConfig, options); // Validate before Codex can change configuration.
-    command(["--version"]);
+    if (!versionChecked) command(["--version"]);
     if (original) {
       backup = configPath + ".openviking-project-memory.backup-" + Date.now() + "-" + randomUUID();
       writeFileSync(backup, original, { flag: "wx", mode: 0o600 });
@@ -128,9 +150,16 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   } else {
     try { install(); await setupAfterInstall(); }
     catch (error) {
-      console.error("OpenViking Project Memory: " + error.message);
-      if (postinstall) console.error("Automatic Codex registration failed. Fix the cause, then rerun npm install -g @haowux/openviking-project-memory.");
-      process.exitCode = 1;
+      if (postinstall && error?.code === "OV_CODEX_NOT_FOUND") {
+        console.log("OpenViking Project Memory: Codex CLI was not detected on PATH; skipped automatic Codex registration.");
+        console.log("  Antigravity / T3 Code: openviking-project-memory install-antigravity");
+        console.log("  Claude Code:           openviking-project-memory install-claude");
+        console.log("  Codex (after install): openviking-project-memory install");
+      } else {
+        console.error("OpenViking Project Memory: " + error.message);
+        if (postinstall) console.error("Automatic Codex registration failed. Fix the cause, then rerun npm install -g @haowux/openviking-project-memory.");
+        process.exitCode = 1;
+      }
     }
   }
 }
