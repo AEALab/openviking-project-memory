@@ -11,7 +11,9 @@ const silentLogger = () => ({ log() {}, logError() {} });
 function sourceProxyConfig(source) {
   const cfg = source.config;
   return buildMcpProxyConfig({
-    ...cfg, account: cfg.sendIdentityHeaders ? cfg.account : "",
+    ...cfg,
+    timeoutMs: cfg.mcpTimeoutMs ?? cfg.timeoutMs ?? 30000,
+    account: cfg.sendIdentityHeaders ? cfg.account : "",
     user: cfg.sendIdentityHeaders ? cfg.user : "", peerId: resolveMcpActorPeerId(cfg),
     mcpUrl: cfg.mcpUrl || cfg.baseUrl + "/mcp", watchedPaths: [], env: {},
   });
@@ -126,7 +128,7 @@ export async function createCombinedReadProxy({
   const discoveryRetryAfter = new Map();
   const callRetryAfter = new Map();
   const timeoutCooldownMs = resolveSourceCooldownMs();
-  let inventoryRefresh;
+  const sourceRefreshes = new Map();
   let tools = new Map();
   const names = [...new Set(plan.sources.flatMap((s) => s.names || [s.name]))];
   function rebuildTools() {
@@ -152,26 +154,32 @@ export async function createCombinedReadProxy({
       tool.annotations = { ...tool.annotations, readOnlyHint: tool.name !== "search", destructiveHint: false };
     }
   }
-  async function refreshUnavailableTools() {
-    if (inventoryRefresh) return inventoryRefresh;
+  async function refreshUnavailableTools(sourcesToCheck = null) {
     if (unavailable.size === 0) return;
     const now = Date.now();
-    const candidates = [...unavailable].filter((source) => (discoveryRetryAfter.get(source) || 0) <= now);
+    const scope = sourcesToCheck ? new Set(sourcesToCheck) : null;
+    const candidates = [...unavailable].filter((source) =>
+      (!scope || scope.has(source)) && (discoveryRetryAfter.get(source) || 0) <= now);
     if (candidates.length === 0) return;
-    inventoryRefresh = Promise.all(candidates.map(async (source) => {
-      try {
-        inventories.set(source, await clients.get(source).tools());
-        unavailable.delete(source);
-        discoveryRetryAfter.delete(source);
-        callRetryAfter.delete(source);
-      } catch (error) {
-        if (error?.timedOut && timeoutCooldownMs > 0) {
-          discoveryRetryAfter.set(source, Date.now() + timeoutCooldownMs);
+    await Promise.all(candidates.map((source) => {
+      if (sourceRefreshes.has(source)) return sourceRefreshes.get(source);
+      const task = (async () => {
+        try {
+          inventories.set(source, await clients.get(source).tools());
+          unavailable.delete(source);
+          discoveryRetryAfter.delete(source);
+          callRetryAfter.delete(source);
+          rebuildTools();
+        } catch (error) {
+          if (error?.timedOut && timeoutCooldownMs > 0) {
+            discoveryRetryAfter.set(source, Date.now() + timeoutCooldownMs);
+          }
+          /* retry unavailable inventories on the next tools/list or tool call (after cooldown if timed out) */
         }
-        /* retry unavailable inventories on the next tools/list (after cooldown if timed out) */
-      }
-    })).then(rebuildTools).finally(() => { inventoryRefresh = undefined; });
-    return inventoryRefresh;
+      })().finally(() => { sourceRefreshes.delete(source); });
+      sourceRefreshes.set(source, task);
+      return task;
+    }));
   }
   await refreshUnavailableTools();
   if (tools.size === 0) {
@@ -199,6 +207,10 @@ export async function createCombinedReadProxy({
       // Session archive references belong to the current conversation unless a source is explicit.
       if (selector === "all" && [input.uri, input.target_uri, ...(Array.isArray(input.uris) ? input.uris : [])]
         .some((uri) => typeof uri === "string" && /^viking:\/\/[^\s"]*\/sessions\//.test(uri))) selected = [primary];
+      const now = Date.now();
+      if (selected.some((source) => unavailable.has(source) && (discoveryRetryAfter.get(source) || 0) <= now)) {
+        await refreshUnavailableTools(selected);
+      }
       const results = await Promise.all(selected.map(async (source) => {
         if (unavailable.has(source) || (callRetryAfter.get(source) || 0) > Date.now()) {
           return { source: source.name, ok: false };

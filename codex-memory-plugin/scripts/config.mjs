@@ -48,10 +48,12 @@ import { resolveOpenVikingCredentials } from "./ov-credentials.mjs";
 import { buildUserAgent, readManifestVersion } from "./shared/credentials.mjs";
 import { HARNESS_KEYS, loadPluginSettings } from "./shared/plugin-config.mjs";
 
-const USER_AGENT = buildUserAgent(
-  "codex",
-  readManifestVersion(new URL("../.codex-plugin/plugin.json", import.meta.url)),
-);
+const MANIFEST_VERSION = readManifestVersion(new URL("../.codex-plugin/plugin.json", import.meta.url));
+const USER_AGENT_HARNESS = {
+  [HARNESS_KEYS.codex]: "codex",
+  [HARNESS_KEYS.claudeCode]: "claude-code",
+  antigravity: "antigravity",
+};
 
 function num(val, fallback) {
   if (typeof val === "number" && Number.isFinite(val)) return val;
@@ -67,10 +69,10 @@ function str(val, fallback) {
   return fallback;
 }
 
-function envBool(name) {
-  const v = process.env[name];
+function envBool(env, name) {
+  const v = env?.[name];
   if (v == null || v === "") return undefined;
-  const lower = v.trim().toLowerCase();
+  const lower = String(v).trim().toLowerCase();
   if (lower === "0" || lower === "false" || lower === "no" || lower === "off") return false;
   if (lower === "1" || lower === "true" || lower === "yes" || lower === "on"
       || lower === "auto" || lower === "client") return true;
@@ -95,68 +97,98 @@ function normalizeAuthMode(val) {
   return ["trusted", "api_key"].includes(mode) ? mode : "";
 }
 
-export function loadConfig(env = process.env) {
+function normalizeHarness(val) {
+  const normalized = str(val, "").toLowerCase().replace(/-/g, "_");
+  if (normalized === "claude_code" || normalized === "claude") return HARNESS_KEYS.claudeCode;
+  if (normalized === "antigravity" || normalized === "agy") return "antigravity";
+  return HARNESS_KEYS.codex;
+}
+
+export function loadConfig(env = process.env, options = {}) {
   const creds = resolveOpenVikingCredentials(env);
   const { cliPath, ovFile, ovPath } = creds;
   const configPath = cliPath || ovPath || null;
 
+  const harness = normalizeHarness(options?.harness ?? env.OPENVIKING_HARNESS);
+  const pluginSection = creds.cliFile && typeof creds.cliFile.plugin === "object" && creds.cliFile.plugin
+    ? creds.cliFile.plugin
+    : {};
+  const hasHarnessSection = Boolean(
+    pluginSection[harness]
+    && typeof pluginSection[harness] === "object"
+    && !Array.isArray(pluginSection[harness]),
+  );
+  const settingsHarness = hasHarnessSection || harness === HARNESS_KEYS.codex
+    ? harness
+    : HARNESS_KEYS.codex;
+
   // ovcli.conf plugin.<harness> overrides plugin.* which overrides ov.conf's
   // codex section, so client-side tuning no longer needs a server config.
-  const cx = { ...(ovFile.codex || {}), ...loadPluginSettings(HARNESS_KEYS.codex, process.env, creds.cliFile) };
+  const cx = { ...(ovFile.codex || {}), ...loadPluginSettings(settingsHarness, env, creds.cliFile) };
   const server = ovFile.server || {};
-  const explicitAuthMode = normalizeAuthMode(process.env.OPENVIKING_AUTH_MODE)
+  const explicitAuthMode = normalizeAuthMode(env.OPENVIKING_AUTH_MODE)
     || normalizeAuthMode(cx.authMode)
     || normalizeAuthMode(cx.auth_mode)
     || normalizeAuthMode(server.auth_mode);
   const authMode = explicitAuthMode || ((creds.account || creds.user) ? "trusted" : "api_key");
 
-  const debug = envBool("OPENVIKING_DEBUG") ?? (cx.debug === true);
+  const debug = envBool(env, "OPENVIKING_DEBUG") ?? (cx.debug === true);
   const defaultLogPath = join(homedir(), ".openviking", "logs", "codex-hooks.log");
-  const debugLogPath = str(process.env.OPENVIKING_DEBUG_LOG, defaultLogPath);
-  const workspacePeer = envBool("OPENVIKING_WORKSPACE_PEER") ?? (cx.workspacePeer !== false);
+  const debugLogPath = str(env.OPENVIKING_DEBUG_LOG, defaultLogPath);
+  const workspacePeer = envBool(env, "OPENVIKING_WORKSPACE_PEER") ?? (cx.workspacePeer !== false);
   const recallPeerScopeRaw = str(
-    process.env.OPENVIKING_RECALL_PEER_SCOPE,
+    env.OPENVIKING_RECALL_PEER_SCOPE,
     str(cx.recallPeerScope, "all"),
   );
   const recallPeerScope = recallPeerScopeRaw === "actor" ? "actor" : "all";
 
   const timeoutMs = Math.max(1000, Math.floor(num(
-    process.env.OPENVIKING_TIMEOUT_MS,
+    env.OPENVIKING_TIMEOUT_MS,
     num(cx.timeoutMs, 15000),
   )));
+  const mcpTimeoutMs = Math.max(1000, Math.floor(num(
+    env.OPENVIKING_MCP_TIMEOUT_MS,
+    num(cx.mcpTimeoutMs, 30000),
+  )));
+  const profileTimeoutMs = Math.max(1000, Math.floor(num(
+    env.OPENVIKING_PROFILE_TIMEOUT_MS,
+    num(cx.profileTimeoutMs, 8000),
+  )));
   const captureTimeoutMs = Math.max(1000, Math.floor(num(
-    process.env.OPENVIKING_CAPTURE_TIMEOUT_MS,
+    env.OPENVIKING_CAPTURE_TIMEOUT_MS,
     num(cx.captureTimeoutMs, Math.max(timeoutMs * 2, 30000)),
   )));
   const recallTimeoutMs = Math.max(1000, Math.floor(num(
-    process.env.OPENVIKING_RECALL_TIMEOUT_MS,
+    env.OPENVIKING_RECALL_TIMEOUT_MS,
     num(cx.recallTimeoutMs, 120000),
   )));
   const defaultRecallCompressTimeoutMs = Math.max(1000, recallTimeoutMs - 10000);
   const recallCompressTimeoutMs = Math.max(1000, Math.floor(num(
-    process.env.OPENVIKING_RECALL_COMPRESS_TIMEOUT_MS,
+    env.OPENVIKING_RECALL_COMPRESS_TIMEOUT_MS,
     num(cx.recallCompressTimeoutMs, defaultRecallCompressTimeoutMs),
   )));
   const recallCompressModel = str(
-    process.env.OPENVIKING_RECALL_COMPRESS_MODEL,
+    env.OPENVIKING_RECALL_COMPRESS_MODEL,
     hasOwn(cx, "recallCompressModel") ? str(cx.recallCompressModel, "") : "",
   );
   const recallCompressBaseUrl = str(
-    process.env.OPENVIKING_RECALL_COMPRESS_BASE_URL,
+    env.OPENVIKING_RECALL_COMPRESS_BASE_URL,
     hasOwn(cx, "recallCompressBaseUrl") ? str(cx.recallCompressBaseUrl, "") : "",
   );
   const cxRecallCompressThinking = hasOwn(cx, "recallCompressThinking")
     ? cx.recallCompressThinking
     : (hasOwn(cx, "recallCompressReasoningEffort") ? cx.recallCompressReasoningEffort : "");
   const recallCompressThinking = str(
-    process.env.OPENVIKING_RECALL_COMPRESS_THINKING,
+    env.OPENVIKING_RECALL_COMPRESS_THINKING,
     str(
-      process.env.OPENVIKING_RECALL_COMPRESS_REASONING_EFFORT,
+      env.OPENVIKING_RECALL_COMPRESS_REASONING_EFFORT,
       str(cxRecallCompressThinking, ""),
     ),
   );
+  const userAgent = buildUserAgent(USER_AGENT_HARNESS[harness] || "codex", MANIFEST_VERSION);
 
   return {
+    harness,
     configPath,
     cliConfigPath: cliPath,
     ovConfigPath: ovPath,
@@ -170,114 +202,116 @@ export function loadConfig(env = process.env) {
     user: creds.user,
     peerId: creds.peerId,
     workspacePeer,
-    userAgent: USER_AGENT,
+    userAgent,
     timeoutMs,
+    mcpTimeoutMs,
+    profileTimeoutMs,
     recallTimeoutMs,
 
-    autoRecall: envBool("OPENVIKING_AUTO_RECALL") ?? (cx.autoRecall !== false),
+    autoRecall: envBool(env, "OPENVIKING_AUTO_RECALL") ?? (cx.autoRecall !== false),
     recallLimit: Math.max(1, Math.floor(num(
-      process.env.OPENVIKING_RECALL_LIMIT,
+      env.OPENVIKING_RECALL_LIMIT,
       num(cx.recallLimit, 10),
     ))),
-    recallLimitConfigured: Boolean(process.env.OPENVIKING_RECALL_LIMIT) ||
+    recallLimitConfigured: Boolean(env.OPENVIKING_RECALL_LIMIT) ||
       hasOwn(cx, "recallLimit"),
     scoreThreshold: Math.min(1, Math.max(0, num(
-      process.env.OPENVIKING_SCORE_THRESHOLD,
+      env.OPENVIKING_SCORE_THRESHOLD,
       num(cx.scoreThreshold, 0.35),
     ))),
     minQueryLength: Math.max(1, Math.floor(num(
-      process.env.OPENVIKING_MIN_QUERY_LENGTH,
+      env.OPENVIKING_MIN_QUERY_LENGTH,
       num(cx.minQueryLength, 3),
     ))),
-    logRankingDetails: envBool("OPENVIKING_LOG_RANKING_DETAILS") ?? (cx.logRankingDetails === true),
+    logRankingDetails: envBool(env, "OPENVIKING_LOG_RANKING_DETAILS") ?? (cx.logRankingDetails === true),
     recallPeerScope,
-    recallCompress: envBool("OPENVIKING_RECALL_COMPRESS") ?? configBool(cx.recallCompress, true),
+    recallCompress: envBool(env, "OPENVIKING_RECALL_COMPRESS") ?? configBool(cx.recallCompress, true),
     recallCompressModel,
     recallCompressBaseUrl,
     recallCompressThinking,
     recallCompressConfigured: Boolean(recallCompressModel || recallCompressThinking),
     recallCompressTimeoutMs,
-    recallCompressDetectOnStartup: envBool("OPENVIKING_RECALL_COMPRESS_DETECT_ON_STARTUP") ?? (cx.recallCompressDetectOnStartup !== false),
+    recallCompressDetectOnStartup: envBool(env, "OPENVIKING_RECALL_COMPRESS_DETECT_ON_STARTUP") ?? (cx.recallCompressDetectOnStartup !== false),
     recallCompressDetectTimeoutMs: Math.max(1000, Math.floor(num(
-      process.env.OPENVIKING_RECALL_COMPRESS_DETECT_TIMEOUT_MS,
+      env.OPENVIKING_RECALL_COMPRESS_DETECT_TIMEOUT_MS,
       num(cx.recallCompressDetectTimeoutMs, 15000),
     ))),
     recallCompressDetectTtlMs: Math.max(0, Math.floor(num(
-      process.env.OPENVIKING_RECALL_COMPRESS_DETECT_TTL_MS,
+      env.OPENVIKING_RECALL_COMPRESS_DETECT_TTL_MS,
       num(cx.recallCompressDetectTtlMs, 604800000),
     ))),
     recallCompressMaxInputChars: Math.max(1000, Math.floor(num(
-      process.env.OPENVIKING_RECALL_COMPRESS_MAX_INPUT_CHARS,
+      env.OPENVIKING_RECALL_COMPRESS_MAX_INPUT_CHARS,
       num(cx.recallCompressMaxInputChars, 18000),
     ))),
     recallCompressMaxBullets: Math.max(1, Math.floor(num(
-      process.env.OPENVIKING_RECALL_COMPRESS_MAX_BULLETS,
+      env.OPENVIKING_RECALL_COMPRESS_MAX_BULLETS,
       num(cx.recallCompressMaxBullets, 6),
     ))),
     recallCompressMaxBulletsConfigured:
-      Boolean(process.env.OPENVIKING_RECALL_COMPRESS_MAX_BULLETS) ||
+      Boolean(env.OPENVIKING_RECALL_COMPRESS_MAX_BULLETS) ||
       hasOwn(cx, "recallCompressMaxBullets"),
 
     // Server-side context assembly (/search mode="context").
     recallMaxTokens: Math.max(64, Math.floor(num(
-      process.env.OPENVIKING_RECALL_MAX_TOKENS,
+      env.OPENVIKING_RECALL_MAX_TOKENS,
       num(cx.recallMaxTokens, 1600),
     ))),
-    recallMaxTokensConfigured: Boolean(process.env.OPENVIKING_RECALL_MAX_TOKENS) ||
+    recallMaxTokensConfigured: Boolean(env.OPENVIKING_RECALL_MAX_TOKENS) ||
       hasOwn(cx, "recallMaxTokens"),
     recallDedupTurns: Math.max(0, Math.floor(num(
-      process.env.OPENVIKING_RECALL_DEDUP_TURNS,
+      env.OPENVIKING_RECALL_DEDUP_TURNS,
       num(cx.recallDedupTurns, 5),
     ))),
     recallQueryExpansion: str(
-      process.env.OPENVIKING_RECALL_QUERY_EXPANSION,
+      env.OPENVIKING_RECALL_QUERY_EXPANSION,
       str(cx.recallQueryExpansion, "auto"),
     ) === "off" ? "off" : "auto",
-    recallQueryExpansionConfigured: Boolean(process.env.OPENVIKING_RECALL_QUERY_EXPANSION) ||
+    recallQueryExpansionConfigured: Boolean(env.OPENVIKING_RECALL_QUERY_EXPANSION) ||
       hasOwn(cx, "recallQueryExpansion"),
 
-    autoCapture: envBool("OPENVIKING_AUTO_CAPTURE") ?? (cx.autoCapture !== false),
-    captureMode: (str(process.env.OPENVIKING_CAPTURE_MODE, str(cx.captureMode, "semantic")) === "keyword")
+    autoCapture: envBool(env, "OPENVIKING_AUTO_CAPTURE") ?? (cx.autoCapture !== false),
+    captureMode: (str(env.OPENVIKING_CAPTURE_MODE, str(cx.captureMode, "semantic")) === "keyword")
       ? "keyword"
       : "semantic",
     captureMaxLength: Math.max(200, Math.floor(num(
-      process.env.OPENVIKING_CAPTURE_MAX_LENGTH,
+      env.OPENVIKING_CAPTURE_MAX_LENGTH,
       num(cx.captureMaxLength, 24000),
     ))),
     captureTimeoutMs,
     captureToolMaxChars: Math.max(200, Math.floor(num(
-      process.env.OPENVIKING_CAPTURE_TOOL_MAX_CHARS,
+      env.OPENVIKING_CAPTURE_TOOL_MAX_CHARS,
       num(cx.captureToolMaxChars, 1000000),
     ))),
-    writePathAsync: envBool("OPENVIKING_WRITE_PATH_ASYNC") ?? (cx.writePathAsync !== false),
+    writePathAsync: envBool(env, "OPENVIKING_WRITE_PATH_ASYNC") ?? (cx.writePathAsync !== false),
     // Default true: a "memory plugin" without assistant-side capture only sees half the
     // conversation, which makes extraction noticeably worse. Mirrors the claude-code plugin
     // (examples/claude-code-memory-plugin/scripts/config.mjs). Operators who want the old
     // user-only behavior can set OPENVIKING_CAPTURE_ASSISTANT_TURNS=0 or codex.captureAssistantTurns=false.
-    captureAssistantTurns: envBool("OPENVIKING_CAPTURE_ASSISTANT_TURNS") ?? (cx.captureAssistantTurns !== false),
-    captureLastAssistantOnStop: envBool("OPENVIKING_CAPTURE_LAST_ASSISTANT_ON_STOP") ?? (cx.captureLastAssistantOnStop !== false),
+    captureAssistantTurns: envBool(env, "OPENVIKING_CAPTURE_ASSISTANT_TURNS") ?? (cx.captureAssistantTurns !== false),
+    captureLastAssistantOnStop: envBool(env, "OPENVIKING_CAPTURE_LAST_ASSISTANT_ON_STOP") ?? (cx.captureLastAssistantOnStop !== false),
     commitTokenThreshold: Math.max(1000, Math.floor(num(
-      process.env.OPENVIKING_COMMIT_TOKEN_THRESHOLD,
+      env.OPENVIKING_COMMIT_TOKEN_THRESHOLD,
       num(cx.commitTokenThreshold, 20000),
     ))),
     commitKeepRecentCount: Math.max(0, Math.floor(num(
-      process.env.OPENVIKING_COMMIT_KEEP_RECENT_COUNT,
+      env.OPENVIKING_COMMIT_KEEP_RECENT_COUNT,
       num(cx.commitKeepRecentCount, 10),
     ))),
 
-    autoCommitOnCompact: envBool("OPENVIKING_AUTO_COMMIT_ON_COMPACT") ?? (cx.autoCommitOnCompact !== false),
-    noAutoInject: envBool("OPENVIKING_NO_AUTO_INJECT") ?? (cx.noAutoInject === true),
+    autoCommitOnCompact: envBool(env, "OPENVIKING_AUTO_COMMIT_ON_COMPACT") ?? (cx.autoCommitOnCompact !== false),
+    noAutoInject: envBool(env, "OPENVIKING_NO_AUTO_INJECT") ?? (cx.noAutoInject === true),
     profileTokenBudget: Math.max(500, Math.floor(num(
-      process.env.OPENVIKING_PROFILE_TOKEN_BUDGET,
+      env.OPENVIKING_PROFILE_TOKEN_BUDGET,
       num(cx.profileTokenBudget, 10000),
     ))),
-    resumeArchiveInject: envBool("OPENVIKING_RESUME_ARCHIVE_INJECT") ?? (cx.resumeArchiveInject !== false),
+    resumeArchiveInject: envBool(env, "OPENVIKING_RESUME_ARCHIVE_INJECT") ?? (cx.resumeArchiveInject !== false),
     resumeArchiveTokenBudget: Math.max(0, Math.floor(num(
-      process.env.OPENVIKING_RESUME_ARCHIVE_TOKEN_BUDGET,
+      env.OPENVIKING_RESUME_ARCHIVE_TOKEN_BUDGET,
       num(cx.resumeArchiveTokenBudget, 32000),
     ))),
     resumeArchiveMaxChars: Math.max(1000, Math.floor(num(
-      process.env.OPENVIKING_RESUME_ARCHIVE_MAX_CHARS,
+      env.OPENVIKING_RESUME_ARCHIVE_MAX_CHARS,
       num(cx.resumeArchiveMaxChars, 6000),
     ))),
 

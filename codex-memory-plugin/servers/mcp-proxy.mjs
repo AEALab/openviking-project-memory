@@ -49,6 +49,7 @@ export function readProxyConfig() {
   currentReadPlan = plan;
   return buildMcpProxyConfig({
     ...cfg, peerId,
+    timeoutMs: cfg.mcpTimeoutMs,
     credentialPath: cfg.configPath,
     watchedPaths: [cfg.cliConfigPath, cfg.ovConfigPath, ...plan.watchedPaths,
       join(homedir(), ".openviking", "project-configs.json")],

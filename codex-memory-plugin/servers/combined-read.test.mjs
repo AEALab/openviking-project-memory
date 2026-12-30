@@ -463,3 +463,90 @@ for (const primary of ["local", "team"]) {
     assert.equal(h.calls.length, unknownStart, "unknown tools never reach a secondary source");
   });
 }
+
+test("tools/call lazily re-discovers a temporarily unavailable source without waiting for tools/list", async (t) => {
+  const h = await fixture(t, { primary: "local", offline: ["team"] });
+  const degraded = await h.call("read", { uri: URI });
+  assert.deepEqual(
+    degraded.structuredContent.sources.map((source) => [source.source, source.ok]),
+    [["local", true], ["team", false]],
+  );
+
+  // Team comes back online; next tools/call self-heals directly without tools/list.
+  h.unavailable.delete("team");
+  const recovered = await h.call("read", { uri: URI });
+  assert.equal(recovered.isError, false);
+  assert.deepEqual(
+    recovered.structuredContent.sources.map((source) => [source.source, source.ok]),
+    [["local", true], ["team", true]],
+  );
+  assert.ok(recovered.content.some((part) => part.text.includes("team distinct body")));
+});
+
+test("combined MCP honors mcpTimeoutMs over shorter hook timeoutMs for source calls", { timeout: 5000 }, async (t) => {
+  let teamAborted = false;
+  const plan = {
+    mode: "combined",
+    sources: ["local", "team"].map((name) => ({
+      name,
+      primary: name === "local",
+      config: {
+        baseUrl: `https://${name}.example.test`,
+        mcpUrl: `https://${name}.example.test/mcp`,
+        apiKey: `synthetic-${name}-key`,
+        account: `${name}-account`,
+        user: `${name}-user`,
+        peerId: `${name}-peer`,
+        authMode: "trusted",
+        sendIdentityHeaders: true,
+        recallPeerScope: "actor",
+        timeoutMs: 200,
+        mcpTimeoutMs: 2000,
+      },
+    })),
+  };
+  const messages = new Map();
+  const proxy = await createCombinedReadProxy({
+    plan,
+    readPlan: () => plan,
+    readPrimaryConfig: () => ({ ...plan.sources[0].config, watchedPaths: [] }),
+    stdin: new PassThrough(),
+    stdout: {
+      write(line, cb) {
+        const msg = JSON.parse(line);
+        messages.set(msg.id, msg);
+        cb?.();
+        return true;
+      },
+    },
+    fetchImpl: async (url, init) => {
+      const name = new URL(url).hostname.split(".")[0];
+      const body = init.body ? JSON.parse(init.body) : null;
+      if (init.method === "DELETE") return new Response(null, { status: 204 });
+      if (body.method === "notifications/initialized") return new Response(null, { status: 202 });
+      if (body.method === "initialize") {
+        return Response.json({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name, version: "1" } } }, {
+          headers: { "Mcp-Session-Id": `${name}-sid` },
+        });
+      }
+      if (body.method === "tools/list") {
+        return Response.json({ jsonrpc: "2.0", id: body.id, result: { tools: [{ name: "find", description: "find", inputSchema: { type: "object", properties: {} } }] } });
+      }
+      if (body.method === "tools/call" && name === "team") {
+        try {
+          await delay(400, undefined, { signal: init.signal });
+        } catch (err) {
+          teamAborted = true;
+          throw err;
+        }
+      }
+      return Response.json({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: `${name} ok` }] } });
+    },
+  });
+  t.after(() => proxy.closeSession());
+  await proxy.handleMessage({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18" } });
+  await proxy.handleMessage({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "find", arguments: { query: "slow" } } });
+  const res = messages.get(2);
+  assert.equal(teamAborted, false, "400ms call must not abort when mcpTimeoutMs=2000 even if hook timeoutMs=200");
+  assert.deepEqual(res.result.structuredContent.sources.map((s) => [s.source, s.ok]), [["local", true], ["team", true]]);
+});

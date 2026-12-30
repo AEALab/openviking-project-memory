@@ -1,5 +1,5 @@
 // Community modification: connection-bound state and serialized session writes.
-import { mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { link, mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { existsSync, linkSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
@@ -167,13 +167,20 @@ export async function listStates(cfg = resolveOpenVikingCredentials()) {
   return states;
 }
 
-export async function withSessionLock(id, cfg, action) {
+const MAX_STALE_RECLAIM_ATTEMPTS = 5;
+
+export async function withSessionLock(id, cfg, action, options = {}) {
   assertSessionRoute(id, cfg);
   const directory = stateDirectory(id, cfg);
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const path = join(directory, safeId(id) + ".lock");
-  const deadline = Date.now() + Math.min(Number(cfg?.captureTimeoutMs) || 20000, 20000);
+  const defaultDeadline = Date.now() + Math.min(Number(cfg?.captureTimeoutMs) || 20000, 20000);
+  const explicitDeadline = Number(options?.deadlineMs);
+  const deadline = Number.isFinite(explicitDeadline) && explicitDeadline > 0
+    ? Math.min(defaultDeadline, explicitDeadline)
+    : defaultDeadline;
   let handle;
+  let reclaimAttempts = 0;
   while (!handle) {
     try {
       handle = await open(path, "wx", 0o600);
@@ -182,19 +189,49 @@ export async function withSessionLock(id, cfg, action) {
       if (handle) { await handle.close(); await rm(path, { force: true }); throw error; }
       if (error.code !== "EEXIST") throw error;
       let abandoned = false;
+      let beforeStat = null;
       try {
+        beforeStat = await stat(path);
         const owner = JSON.parse(await readFile(path, "utf8"));
         if (Number.isInteger(owner.pid) && owner.pid > 0) {
           try { process.kill(owner.pid, 0); }
           catch (probe) { abandoned = probe.code === "ESRCH"; }
         }
-      } catch { /* The owner may still be writing its PID. */ }
+      } catch { /* The owner may still be writing its PID or already released the lock. */ }
+      if (abandoned && reclaimAttempts < MAX_STALE_RECLAIM_ATTEMPTS) {
+        reclaimAttempts += 1;
+        const stalePath = `${path}.stale-${process.pid}-${randomUUID()}`;
+        let renamed = false;
+        try {
+          await rename(path, stalePath);
+          renamed = true;
+        } catch (renameErr) {
+          if (renameErr.code === "ENOENT") continue;
+        }
+        if (renamed) {
+          let racedLiveLock = false;
+          try {
+            const afterStat = await stat(stalePath);
+            if (beforeStat && (afterStat.ino !== beforeStat.ino || afterStat.dev !== beforeStat.dev)) {
+              racedLiveLock = true;
+              await link(stalePath, path).catch(() => {});
+            }
+          } finally {
+            await rm(stalePath, { force: true }).catch(() => {});
+          }
+          if (!racedLiveLock) continue;
+          if (Date.now() < deadline) {
+            await delay(Math.min(25, Math.max(1, deadline - Date.now())));
+            continue;
+          }
+        }
+      }
       if (abandoned || Date.now() >= deadline) {
         const failure = new Error("OpenViking session lock is busy or abandoned; retry, or verify the lock PID before removing " + path);
         failure.code = "OV_SESSION_LOCKED";
         throw failure;
       }
-      await delay(25);
+      await delay(Math.min(25, Math.max(1, deadline - Date.now())));
     }
   }
   try {

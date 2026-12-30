@@ -119,15 +119,55 @@ test("corrupt cursors are preserved instead of resetting and replaying history",
   assert.equal(await readFile(join(path, "corrupt.json"), "utf8"), "{");
 });
 
-test("an abandoned session lock is reported and preserved for verified recovery", async (t) => {
+test("an abandoned dead-PID session lock is safely reclaimed without leaving stale files", async (t) => {
   const path = await fixture(t);
   const lock = join(path, "abandoned.lock");
-  const content = JSON.stringify({ pid: 2147483647 });
+  await writeFile(lock, JSON.stringify({ pid: 2147483647 }));
+  let ran = false;
+  await withSessionLock("abandoned", local, async () => {
+    ran = true;
+    const owner = JSON.parse(await readFile(lock, "utf8"));
+    assert.equal(owner.pid, process.pid);
+  });
+  assert.equal(ran, true);
+  await assert.rejects(readFile(lock), { code: "ENOENT" });
+  const leftover = fs.readdirSync(path).filter((name) => name.includes(".stale-"));
+  assert.deepEqual(leftover, []);
+});
+
+test("a live-PID session lock is respected, bounded by deadlineMs, and preserved", async (t) => {
+  const path = await fixture(t);
+  const lock = join(path, "busy.lock");
+  const content = JSON.stringify({ pid: process.pid });
   await writeFile(lock, content);
-  await assert.rejects(withSessionLock("abandoned", local, async () => {
-    assert.fail("an abandoned lock must not be bypassed");
-  }), { code: "OV_SESSION_LOCKED" });
+  const t0 = Date.now();
+  await assert.rejects(
+    withSessionLock("busy", { ...local, captureTimeoutMs: 10000 }, async () => {
+      assert.fail("a live lock must not be bypassed");
+    }, { deadlineMs: Date.now() + 80 }),
+    { code: "OV_SESSION_LOCKED" },
+  );
+  const elapsed = Date.now() - t0;
+  assert.ok(elapsed < 1000, `expected deadlineMs to bound lock wait, took ${elapsed}ms`);
   assert.equal(await readFile(lock, "utf8"), content);
+});
+
+test("concurrent contenders racing to reclaim a dead-PID lock serialize cleanly", async (t) => {
+  const path = await fixture(t);
+  const lock = join(path, "race-dead.lock");
+  await writeFile(lock, JSON.stringify({ pid: 2147483647 }));
+  let active = 0;
+  let completed = 0;
+  const run = () => withSessionLock("race-dead", local, async () => {
+    assert.equal(active++, 0);
+    await delay(25);
+    completed += 1;
+    active--;
+  });
+  await Promise.all([run(), run(), run()]);
+  assert.equal(completed, 3);
+  await assert.rejects(readFile(lock), { code: "ENOENT" });
+  assert.deepEqual(fs.readdirSync(path).filter((name) => name.includes(".stale-")), []);
 });
 
 test("first routes are complete when published and a concurrent winner is never replaced", async (t) => {
@@ -174,11 +214,11 @@ test("canonical URL identity enriches a legacy route without moving its cursor o
     assert.notEqual(legacyScope, connectionScope(raw));
     assert.equal(connectionScope(raw), connectionScope(equivalent));
     const lock = join(legacyDir, "legacy.lock");
-    const owner = JSON.stringify({ pid: 2147483647 });
+    const owner = JSON.stringify({ pid: process.pid });
     await writeFile(lock, owner);
     await assert.rejects(withSessionLock("legacy", raw, async () => {
-      assert.fail("the original lock must not be bypassed");
-    }), { code: "OV_SESSION_LOCKED" });
+      assert.fail("the original live lock must not be bypassed");
+    }, { deadlineMs: Date.now() + 80 }), { code: "OV_SESSION_LOCKED" });
     assert.deepEqual(await readJson(routePath("legacy")), {
       scope: legacyScope, identity: connectionScope(raw)
     });
